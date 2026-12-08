@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="es" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pixel Music Studio — Estudio de Videoclips 16-Bit</title>
+    <meta
+      name="description"
+      content="Estudio web de creación de videoclips musicales con estética pixel art. Importa MP3, sincroniza y edita subtítulos SRT en tiempo real."
+    />
+    <meta property="og:title" content="Pixel Music Studio — Estudio de Videoclips 16-Bit" />
+    <meta
+      property="og:description"
+      content="Estudio web de creación de videoclips musicales con estética pixel art. Importa MP3, sincroniza y edita subtítulos SRT en tiempo real."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=JetBrains+Mono:wght@400;500;600&family=Montserrat:ital,wght@0,400;0,600;0,700;0,800;1,400;1,700&family=Open+Sans:ital,wght@0,400;0,600;0,700;1,400;1,700&family=Oswald:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Poppins:ital,wght@0,400;0,600;0,700;0,800;1,400;1,700&family=Press+Start+2P&family=Roboto:ital,wght@0,400;0,700;0,900;1,400;1,700&family=Silkscreen:wght@400;700&family=VT323&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.addEventListener(
+        'error',
+        function (event) {
+          var src = String((event && event.filename) || (event && event.error && event.error.stack) || '');
+          var msg = String((event && event.message) || (event && event.error && event.error.message) || '');
+          if (src.indexOf('chrome-extension://') !== -1 && msg.indexOf('Cannot set property fetch') !== -1) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        },
+        true,
+      );
+    </script>
+  </head>
+  <body class="bg-[#0a0e17] text-[#e6edf7] antialiased selection:bg-[#38bdf8]/30 selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

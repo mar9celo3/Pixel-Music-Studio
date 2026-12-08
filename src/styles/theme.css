@@ -1,0 +1,32 @@
+:root {
+  /* 60% Dominant neutral dark blue-black studio canvas */
+  --pms-bg-canvas: #0a0e17;
+  --pms-bg-stage: #050810;
+
+  /* 30% Structural surfaces & subtle hairlines */
+  --pms-bg-panel: #111827;
+  --pms-bg-panel-elevated: #172033;
+  --pms-bg-input: #0d1321;
+  --pms-border-subtle: #233048;
+  --pms-border-strong: #324464;
+
+  /* Text hierarchy with optical compensation for dark surfaces */
+  --pms-text-primary: #eef3fb;
+  --pms-text-secondary: #9fb0cb;
+  --pms-text-muted: #6b7d99;
+
+  /* 10% Retro 16-bit functional accents (restrained, high intent) */
+  --pms-accent-green: #22c55e;
+  --pms-accent-green-bright: #4ade80;
+  --pms-accent-cyan: #38bdf8;
+  --pms-accent-violet: #8b5cf6;
+
+  /* Semantic signals (always paired with explicit text/icon) */
+  --pms-warning: #f59e0b;
+  --pms-danger: #ef4444;
+
+  /* Typography */
+  --pms-font-ui: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --pms-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  --pms-font-pixel: 'Silkscreen', 'Courier New', monospace;
+}

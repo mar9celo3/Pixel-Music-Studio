@@ -1,0 +1,6 @@
+{
+  "name": "Pixel Music Studio",
+  "description": "Estudio web de creación de videoclips musicales con estética pixel art de 16 bits. Etapa 1: reproductor de audio MP3, importación, sincronización en tiempo real y edición de subtítulos SRT.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
