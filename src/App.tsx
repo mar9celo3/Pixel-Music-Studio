@@ -1020,6 +1020,7 @@ export default function App() {
         <StudioTimelineWorkspace
           timeline={timeline.timeline}
           effectiveDurationSec={timeline.effectiveDurationSec}
+          canvasDurationSec={timeline.canvasDurationSec}
           playheadSec={timeline.playheadSec}
           isPlaying={timeline.isPlaying}
           selectedClipIds={timeline.selectedClipIds}
@@ -1154,6 +1155,19 @@ export default function App() {
             const d = timeline.fitDurationToAudio();
             pushToast('success', `Duración ajustada a ${d}s`);
           }}
+          onSetVideoEndSec={(sec) => {
+            const applied = timeline.setVideoEndSec(sec);
+            if (applied === null) {
+              pushToast('info', 'Corte final eliminado — duración completa restaurada');
+            } else {
+              pushToast(
+                'success',
+                `Corte final fijado en ${applied.toFixed(1)}s`,
+                'Esa será la duración final del video completo al reproducir y exportar.',
+              );
+            }
+          }}
+          onSetVideoEndSecTransient={timeline.setVideoEndSecTransient}
           autoAdaptNewClipsToAudio={timeline.autoAdaptNewClipsToAudio}
           onToggleAutoAdaptNewClipsToAudio={() => {
             const next = !timeline.autoAdaptNewClipsToAudio;
@@ -1517,6 +1531,8 @@ export default function App() {
         config={videoExport.config}
         capabilities={videoExport.capabilities}
         isProbingCapabilities={videoExport.isProbingCapabilities}
+        localFfmpegCapabilities={videoExport.localFfmpegCapabilities}
+        isProbingLocalFfmpeg={videoExport.isProbingLocalFfmpeg}
         progress={videoExport.progress}
         fullResult={videoExport.fullResult}
         sampleResult={videoExport.sampleResult}
@@ -1541,6 +1557,10 @@ export default function App() {
         onApplySocialPreset={videoExport.applySocialPreset}
         onSelectFps={videoExport.setFps}
         onSelectFormat={videoExport.setFormat}
+        onSelectRenderEngine={videoExport.setRenderEngine}
+        onSelectHardwareAcceleration={videoExport.setHardwareAcceleration}
+        onSelectFfmpegEncoder={videoExport.setFfmpegEncoder}
+        onRefreshLocalFfmpeg={() => videoExport.refreshLocalFfmpegCapabilities(true)}
         onRenderPreviewFrame={videoExport.renderPreviewFrameToCanvas}
         onRegisterLiveProgressCanvas={videoExport.registerLiveProgressCanvas}
         onStartFullExport={videoExport.startFullExport}

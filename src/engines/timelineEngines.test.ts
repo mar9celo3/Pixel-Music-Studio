@@ -23,6 +23,8 @@ import {
   adaptTimelineClipsToAudioDuration,
   buildDemoTestComposition,
   computeClipVisualLanes,
+  computeEffectiveTimelineDuration,
+  computeTimelineCanvasSpan,
   createAudioClip,
   createCharacterClip,
   createEffectClip,
@@ -32,10 +34,12 @@ import {
   duplicateClips,
   duplicateTimelineTrack,
   insertTrackOfTypeGrouped,
+  normalizeTimelineData,
   pasteClipsAtTime,
   reorderTimelineTrack,
   resolveNonOverlappingTrackForClip,
   separateOverlappingTrackClips,
+  setTimelineVideoEnd,
   splitClipAtTime,
   trimClipLeft,
   trimClipRight,
@@ -545,5 +549,47 @@ describe('Stage 5 — TimelineCompositionEngine & timelineService', () => {
     assert.equal(lanes.laneByClipId[overlapClips[1].id], 1);
     assert.equal(lanes.laneByClipId[overlapClips[2].id], 2);
     assert.equal(lanes.laneByClipId[overlapClips[3].id], 0);
+  });
+
+  it('sets, clamps, persists, and clears the final video cut (videoEndSec) while preserving full canvas span', () => {
+    const base = createEmptyTimelineData();
+    const audioClip = createAudioClip({
+      trackId: 'track_audio_1',
+      fileName: 'cancion.mp3',
+      durationSec: 40,
+    });
+    const tl = { ...base, durationSec: 40, clips: [audioClip] };
+
+    // Before final cut: effective duration matches full timeline span
+    assert.equal(computeEffectiveTimelineDuration(tl), 42);
+    assert.equal(computeTimelineCanvasSpan(tl), 42);
+
+    // Set final cut at 12.5s: final video duration becomes 12.5s, canvas still shows all 42s of clips
+    const cut = setTimelineVideoEnd(tl, 12.5);
+    assert.equal(cut.videoEndSec, 12.5);
+    assert.equal(computeEffectiveTimelineDuration(cut), 12.5);
+    assert.equal(computeTimelineCanvasSpan(cut), 42);
+
+    // Clamps below minimum (0.5s)
+    const tooShort = setTimelineVideoEnd(tl, 0.1);
+    assert.equal(tooShort.videoEndSec, 0.5);
+    assert.equal(computeEffectiveTimelineDuration(tooShort), 0.5);
+
+    // Preserved across normalizeTimelineData & project save/reload
+    const normalized = normalizeTimelineData(cut);
+    assert.equal(normalized.videoEndSec, 12.5);
+    assert.equal(computeEffectiveTimelineDuration(normalized), 12.5);
+
+    const repo = new LocalStorageProjectRepository(new MemoryStorage());
+    const proj = createEmptyProject('Corte Final Test');
+    proj.timeline = cut;
+    const saved = repo.saveProject(proj);
+    const reloaded = repo.loadProject(saved.id);
+    assert.equal(reloaded?.timeline?.videoEndSec, 12.5);
+
+    // Clearing restores full automatic duration
+    const cleared = setTimelineVideoEnd(cut, null);
+    assert.equal(cleared.videoEndSec, null);
+    assert.equal(computeEffectiveTimelineDuration(cleared), 42);
   });
 });

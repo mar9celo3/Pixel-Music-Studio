@@ -146,7 +146,7 @@ export function ExportCompleteView({
             <div className="col-span-2 rounded border border-[#1d283d] bg-[#111827] px-2.5 py-2">
               <div className="flex items-center gap-1.5 text-[10px] text-[#7c90b2]">
                 <FileVideo className="h-3 w-3 text-[#38bdf8]" aria-hidden="true" />
-                <span>Formato y códecs reales</span>
+                <span>Formato, códecs y aceleración reales</span>
               </div>
               <div
                 data-testid="export-result-codecs"
@@ -154,6 +154,14 @@ export function ExportCompleteView({
               >
                 {formatUpper} · Video: {result.videoCodecLabel}
               </div>
+              {result.accelerationLabel && (
+                <div
+                  data-testid="export-result-acceleration"
+                  className="mt-0.5 text-[11px] font-medium text-[#7dd3fc]"
+                >
+                  Aceleración: {result.accelerationLabel}
+                </div>
+              )}
               <div className="mt-0.5 flex items-center gap-1 text-[11px] text-[#9fb0cb]">
                 {result.hasAudioTrack ? (
                   <Volume2 className="h-3 w-3 text-[#34d399]" aria-hidden="true" />

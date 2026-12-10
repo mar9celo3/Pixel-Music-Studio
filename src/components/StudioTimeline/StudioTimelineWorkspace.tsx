@@ -32,6 +32,7 @@ import { TimelineToolbar } from './TimelineToolbar';
 interface StudioTimelineWorkspaceProps {
   timeline: TimelineProjectData;
   effectiveDurationSec: number;
+  canvasDurationSec: number;
   playheadSec: number;
   isPlaying: boolean;
   selectedClipIds: string[];
@@ -129,6 +130,8 @@ interface StudioTimelineWorkspaceProps {
   onSetZoomPxPerSec: (px: number) => void;
   onFitZoom: (containerWidthPx: number) => void;
   onFitDurationToAudio: () => void;
+  onSetVideoEndSec: (sec: number | null) => void;
+  onSetVideoEndSecTransient: (sec: number) => void;
   autoAdaptNewClipsToAudio: boolean;
   onToggleAutoAdaptNewClipsToAudio: () => void;
   onAdaptClipsToAudio: () => void;
@@ -165,6 +168,20 @@ function isEditableElement(target: EventTarget | null): boolean {
 export function StudioTimelineWorkspace(props: StudioTimelineWorkspaceProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [mobileDrawer, setMobileDrawer] = useState<'none' | 'resources' | 'properties'>('none');
+  const [isPickingFinalCut, setIsPickingFinalCut] = useState(false);
+
+  const activeVideoEndSec =
+    typeof props.timeline.videoEndSec === 'number' && Number.isFinite(props.timeline.videoEndSec)
+      ? props.timeline.videoEndSec
+      : null;
+
+  const handlePickFinalCutSec = useCallback(
+    (sec: number) => {
+      props.onSetVideoEndSec(sec);
+      setIsPickingFinalCut(false);
+    },
+    [props],
+  );
 
   const selectionDurationSec = useMemo(() => {
     if (props.selectedClips.length === 0) return 0;
@@ -250,6 +267,11 @@ export function StudioTimelineWorkspace(props: StudioTimelineWorkspaceProps) {
       if (isEditableElement(e.target)) return;
       const mod = e.ctrlKey || e.metaKey;
 
+      if (e.key === 'Escape' && isPickingFinalCut) {
+        e.preventDefault();
+        setIsPickingFinalCut(false);
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         props.onTogglePlayPause();
@@ -320,7 +342,7 @@ export function StudioTimelineWorkspace(props: StudioTimelineWorkspaceProps) {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [props]);
+  }, [isPickingFinalCut, props]);
 
   const resourcePanel = (
     <ResourceLibraryPanel
@@ -382,9 +404,21 @@ export function StudioTimelineWorkspace(props: StudioTimelineWorkspaceProps) {
         pxPerSec={props.pxPerSec}
         hasAudio={props.audioTrack !== null}
         autoAdaptNewClipsToAudio={props.autoAdaptNewClipsToAudio}
+        playheadSec={props.playheadSec}
+        videoEndSec={activeVideoEndSec}
+        isPickingFinalCut={isPickingFinalCut}
         onUndo={props.onUndo}
         onRedo={props.onRedo}
         onSplit={props.onSplitAtPlayhead}
+        onTogglePickFinalCut={() => setIsPickingFinalCut((prev) => !prev)}
+        onSetFinalCutAtPlayhead={() => {
+          props.onSetVideoEndSec(Math.max(0.5, props.playheadSec));
+          setIsPickingFinalCut(false);
+        }}
+        onClearFinalCut={() => {
+          props.onSetVideoEndSec(null);
+          setIsPickingFinalCut(false);
+        }}
         onCopy={props.onCopySelected}
         onPaste={props.onPasteCopied}
         onDuplicate={props.onDuplicateSelected}
@@ -489,12 +523,16 @@ export function StudioTimelineWorkspace(props: StudioTimelineWorkspaceProps) {
       <TimelineCanvas
         timeline={props.timeline}
         effectiveDurationSec={props.effectiveDurationSec}
+        canvasDurationSec={props.canvasDurationSec}
         playheadSec={props.playheadSec}
         pxPerSec={props.pxPerSec}
         selectedClipIds={props.selectedClipIds}
         activeTrackId={props.activeTrackId}
         waveform={props.waveform}
         scrollContainerRef={scrollContainerRef}
+        isPickingFinalCut={isPickingFinalCut}
+        onPickFinalCutSec={handlePickFinalCutSec}
+        onDragFinalCutSec={props.onSetVideoEndSecTransient}
         onSeek={props.onSeek}
         onSelectClips={props.onSelectClips}
         onSelectTrack={props.onSelectTrack}

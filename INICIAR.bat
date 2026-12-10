@@ -23,16 +23,35 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "node_modules" (
+if not exist "node_modules\.bin\tsx.cmd" (
   echo Instalando dependencias por primera vez ^(puede tardar 1-2 minutos^)...
   echo.
   call npm install
   if errorlevel 1 (
     echo.
-    echo [ERROR] No se pudieron instalar las dependencias.
-    pause
-    exit /b 1
+    echo Reintentando instalacion con --legacy-peer-deps...
+    echo.
+    call npm install --legacy-peer-deps
+    if errorlevel 1 (
+      echo.
+      echo [ERROR] No se pudieron instalar las dependencias.
+      pause
+      exit /b 1
+    )
   )
+  echo.
+)
+
+where ffmpeg >nul 2>&1
+if errorlevel 1 (
+  echo [AVISO] FFmpeg local no detectado ^(opcional para GPU AMD AMF^).
+  echo         Para activar exportacion con tu GPU AMD Radeon en Windows, instala FFmpeg:
+  echo           winget install Gyan.FFmpeg
+  echo         y vuelve a abrir INICIAR.bat.
+  echo         ^(El modo WebCodecs GPU del navegador funcionara de todas formas.^)
+  echo.
+) else (
+  echo [OK] FFmpeg local detectado ^(listo para aceleracion AMD AMF / GPU^).
   echo.
 )
 

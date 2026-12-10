@@ -13,11 +13,13 @@ import {
   type ExportContainerFormat,
   type ExportFileSizeEstimate,
   type ExportFps,
+  type ExportHardwarePreference,
   type ExportMemoryAssessment,
   type ExportQualityProfileId,
   type ExportReviewCheckpoint,
   type ExportValidationIssue,
   type ExportVideoConfig,
+  type LocalFfmpegCapabilities,
 } from '../types/export';
 import type { PreviewAspectRatio } from '../types/style';
 
@@ -159,6 +161,9 @@ export function createDefaultExportConfig(
     includeAudio: true,
     audioBitrateKbps: QUALITY_PROFILES[quality].defaultAudioBitrateKbps,
     audioSampleRateHz: 48000,
+    renderEngine: 'webcodecs',
+    hardwareAcceleration: 'prefer-hardware',
+    ffmpegEncoder: 'auto',
   };
 }
 
@@ -344,6 +349,7 @@ export function validateExportProjectSnapshot(
   snapshot: ExportCompositionSnapshot,
   config: ExportVideoConfig,
   capabilities: CodecSupportReport | null,
+  localFfmpegCapabilities?: LocalFfmpegCapabilities | null,
 ): ExportValidationIssue[] {
   const issues: ExportValidationIssue[] = [];
   const effectiveDuration = config.rangeDurationSec ?? snapshot.durationSec;
@@ -450,8 +456,59 @@ export function validateExportProjectSnapshot(
     });
   }
 
-  // Validate codec capabilities
-  if (capabilities) {
+  // Validate codec / local FFmpeg capabilities depending on selected render engine
+  if (config.renderEngine === 'local-ffmpeg') {
+    if (localFfmpegCapabilities) {
+      if (!localFfmpegCapabilities.serverReachable) {
+        issues.push({
+          id: 'local-ffmpeg-server-unreachable',
+          severity: 'error',
+          title: 'Servidor local FFmpeg no disponible',
+          detail:
+            'El modo FFmpeg local requiere ejecutar el estudio en tu PC con INICIAR.bat (o npm run dev). Puedes cambiar al modo Navegador (WebCodecs) mientras tanto.',
+        });
+      } else if (!localFfmpegCapabilities.ffmpegAvailable) {
+        issues.push({
+          id: 'local-ffmpeg-missing',
+          severity: 'error',
+          title: 'FFmpeg no está instalado en tu sistema',
+          detail:
+            localFfmpegCapabilities.installHint ??
+            'Instala FFmpeg en Windows ejecutando "winget install Gyan.FFmpeg" en PowerShell y reinicia INICIAR.bat.',
+        });
+      } else if (
+        config.format === 'webm' &&
+        !localFfmpegCapabilities.encoders.libvpx_vp9
+      ) {
+        issues.push({
+          id: 'local-ffmpeg-no-webm',
+          severity: 'error',
+          title: 'FFmpeg local sin soporte WebM (libvpx-vp9)',
+          detail: 'Tu instalación de FFmpeg no incluye libvpx-vp9. Selecciona formato MP4 para exportar.',
+        });
+      } else if (
+        config.format === 'mp4' &&
+        !localFfmpegCapabilities.recommendedMp4Encoder
+      ) {
+        issues.push({
+          id: 'local-ffmpeg-no-mp4',
+          severity: 'error',
+          title: 'FFmpeg local sin codificador MP4',
+          detail: 'No se encontró h264_amf, h264_nvenc, h264_qsv ni libx264 en tu FFmpeg local.',
+        });
+      } else if (
+        config.ffmpegEncoder === 'h264_amf' &&
+        !localFfmpegCapabilities.encoders.h264_amf
+      ) {
+        issues.push({
+          id: 'local-ffmpeg-amf-fallback',
+          severity: 'warning',
+          title: 'GPU AMD AMF (h264_amf) no detectado en este equipo',
+          detail: `FFmpeg usará automáticamente ${localFfmpegCapabilities.recommendedLabel}. En Windows con tarjeta AMD Radeon, usa FFmpeg de Gyan.dev con drivers Adrenalin actualizados.`,
+        });
+      }
+    }
+  } else if (capabilities) {
     if (capabilities.recommendedEngine === 'unsupported' || !capabilities.resolvedFormat) {
       issues.push({
         id: 'unsupported-codecs',
@@ -588,8 +645,44 @@ export async function resolveSupportedAudioEncoderConfig(
 }
 
 /**
+ * Formats a human-readable Spanish label for WebCodecs hardwareAcceleration mode.
+ */
+export function formatWebCodecsAccelerationLabel(
+  requested: ExportHardwarePreference,
+  resolved: ExportHardwarePreference,
+): string {
+  if (resolved === 'prefer-hardware') {
+    return 'GPU (Aceleración por hardware)';
+  }
+  if (resolved === 'prefer-software') {
+    return requested === 'prefer-hardware'
+      ? 'CPU (Respaldo software — GPU no disponible)'
+      : 'CPU (Software)';
+  }
+  return requested === 'prefer-hardware'
+    ? 'Auto (Respaldo sin GPU dedicada)'
+    : 'Automático (Navegador)';
+}
+
+/**
+ * Resolves the probe order of WebCodecs `hardwareAcceleration` values for a user choice
+ * so selecting GPU tries `prefer-hardware` first and seamlessly falls back if unsupported.
+ */
+export function buildHardwarePreferenceFallbackOrder(
+  requested: ExportHardwarePreference,
+): ExportHardwarePreference[] {
+  if (requested === 'prefer-hardware') {
+    return ['prefer-hardware', 'no-preference', 'prefer-software'];
+  }
+  if (requested === 'prefer-software') {
+    return ['prefer-software', 'no-preference'];
+  }
+  return ['no-preference', 'prefer-hardware', 'prefer-software'];
+}
+
+/**
  * Probes real browser WebCodecs (`VideoEncoder`, `AudioEncoder`) and `MediaRecorder` support
- * for the requested resolution, FPS, bitrate, and format.
+ * for the requested resolution, FPS, bitrate, format, and GPU/CPU hardwareAcceleration preference.
  */
 export async function detectExportCapabilities(
   width: number,
@@ -597,6 +690,7 @@ export async function detectExportCapabilities(
   fps: ExportFps,
   videoBitrateBps: number,
   requestedFormat: ExportContainerFormat,
+  hardwarePreference: ExportHardwarePreference = 'prefer-hardware',
 ): Promise<CodecSupportReport> {
   const norm = normalizeExportDimensions(width, height);
   const webCodecsAvailable =
@@ -610,68 +704,116 @@ export async function detectExportCapabilities(
 
   let mp4H264Supported = false;
   let mp4H264CodecString: string | null = null;
+  let mp4H264Accel: ExportHardwarePreference | null = null;
   let mp4Vp9Supported = false;
+  let mp4Vp9Accel: ExportHardwarePreference | null = null;
   let webmVp9Supported = false;
   let webmVp8Supported = false;
+  let webmVp8Accel: ExportHardwarePreference | null = null;
   let mp4AacSupported = false;
   let mp4OpusSupported = false;
   let webmOpusSupported = false;
+  let hardwareEncoderSupported = false;
+
+  const hwOrder = buildHardwarePreferenceFallbackOrder(hardwarePreference);
 
   if (webCodecsAvailable) {
-    // Probe H.264 candidates (Baseline first for zero B-frame reordering & fastest cross-platform encode)
-    for (const codec of getH264CandidateCodecs(norm.width, norm.height)) {
+    // Independently check if hardware-accelerated H.264 or VP9 is supported on this device
+    for (const codec of getH264CandidateCodecs(norm.width, norm.height).slice(0, 2)) {
       try {
-        const res = await VideoEncoder.isConfigSupported({
+        const hwProbe = await VideoEncoder.isConfigSupported({
           codec,
           width: norm.width,
           height: norm.height,
           bitrate: videoBitrateBps,
           framerate: fps,
           latencyMode: 'quality',
+          hardwareAcceleration: 'prefer-hardware',
           avc: { format: 'avc' },
         });
-        if (res.supported) {
-          mp4H264Supported = true;
-          mp4H264CodecString = codec;
+        if (hwProbe.supported) {
+          hardwareEncoderSupported = true;
           break;
         }
       } catch {
-        // Try next profile
+        // ignore
+      }
+    }
+
+    // Probe H.264 candidates respecting the user's GPU/CPU hardwareAcceleration preference
+    outerH264: for (const hwPref of hwOrder) {
+      for (const codec of getH264CandidateCodecs(norm.width, norm.height)) {
+        try {
+          const res = await VideoEncoder.isConfigSupported({
+            codec,
+            width: norm.width,
+            height: norm.height,
+            bitrate: videoBitrateBps,
+            framerate: fps,
+            latencyMode: 'quality',
+            hardwareAcceleration: hwPref,
+            avc: { format: 'avc' },
+          });
+          if (res.supported) {
+            mp4H264Supported = true;
+            mp4H264CodecString = codec;
+            mp4H264Accel = hwPref;
+            if (hwPref === 'prefer-hardware') {
+              hardwareEncoderSupported = true;
+            }
+            break outerH264;
+          }
+        } catch {
+          // Try next profile or hardware preference
+        }
       }
     }
 
     // Probe VP9 (supported in both MP4-ISOBMFF and WebM!)
-    try {
-      const vp9Res = await VideoEncoder.isConfigSupported({
-        codec: 'vp09.00.10.08',
-        width: norm.width,
-        height: norm.height,
-        bitrate: videoBitrateBps,
-        framerate: fps,
-        latencyMode: 'quality',
-      });
-      if (vp9Res.supported) {
-        mp4Vp9Supported = true;
-        webmVp9Supported = true;
+    for (const hwPref of hwOrder) {
+      try {
+        const vp9Res = await VideoEncoder.isConfigSupported({
+          codec: 'vp09.00.10.08',
+          width: norm.width,
+          height: norm.height,
+          bitrate: videoBitrateBps,
+          framerate: fps,
+          latencyMode: 'quality',
+          hardwareAcceleration: hwPref,
+        });
+        if (vp9Res.supported) {
+          mp4Vp9Supported = true;
+          webmVp9Supported = true;
+          mp4Vp9Accel = hwPref;
+          if (hwPref === 'prefer-hardware') {
+            hardwareEncoderSupported = true;
+          }
+          break;
+        }
+      } catch {
+        // Try next preference
       }
-    } catch {
-      // ignore
     }
 
     // Probe VP8 (WebM fallback)
-    try {
-      const vp8Res = await VideoEncoder.isConfigSupported({
-        codec: 'vp8',
-        width: norm.width,
-        height: norm.height,
-        bitrate: videoBitrateBps,
-        framerate: fps,
-      });
-      if (vp8Res.supported) {
-        webmVp8Supported = true;
+    for (const hwPref of hwOrder) {
+      try {
+        const vp8Res = await VideoEncoder.isConfigSupported({
+          codec: 'vp8',
+          width: norm.width,
+          height: norm.height,
+          bitrate: videoBitrateBps,
+          framerate: fps,
+          hardwareAcceleration: hwPref,
+        });
+        if (vp8Res.supported) {
+          webmVp8Supported = true;
+          webmVp8Accel = hwPref;
+          break;
+        }
+      } catch {
+        // Try next preference
       }
-    } catch {
-      // ignore
     }
   }
 
@@ -714,6 +856,7 @@ export async function detectExportCapabilities(
   let resolvedFormat: ExportContainerFormat | null = null;
   let resolvedVideoCodecLabel = 'No disponible';
   let resolvedAudioCodecLabel = 'Sin audio';
+  let hardwareAccelerationUsed: ExportHardwarePreference = hardwarePreference;
   let warningMessage: string | null = null;
 
   if (requestedFormat === 'mp4') {
@@ -721,6 +864,7 @@ export async function detectExportCapabilities(
       recommendedEngine = 'webcodecs-mp4';
       resolvedFormat = 'mp4';
       resolvedVideoCodecLabel = `H.264 (${mp4H264CodecString})`;
+      hardwareAccelerationUsed = mp4H264Accel ?? hardwarePreference;
       resolvedAudioCodecLabel = mp4AacSupported
         ? 'AAC-LC (48 kHz)'
         : mp4OpusSupported
@@ -734,6 +878,7 @@ export async function detectExportCapabilities(
       recommendedEngine = 'webcodecs-mp4';
       resolvedFormat = 'mp4';
       resolvedVideoCodecLabel = 'VP9 en MP4 (WebCodecs)';
+      hardwareAccelerationUsed = mp4Vp9Accel ?? hardwarePreference;
       resolvedAudioCodecLabel = mp4AacSupported
         ? 'AAC-LC (48 kHz)'
         : mp4OpusSupported
@@ -752,6 +897,7 @@ export async function detectExportCapabilities(
       recommendedEngine = 'webcodecs-webm';
       resolvedFormat = 'webm';
       resolvedVideoCodecLabel = webmVp9Supported ? 'VP9 (WebM)' : 'VP8 (WebM)';
+      hardwareAccelerationUsed = (webmVp9Supported ? mp4Vp9Accel : webmVp8Accel) ?? hardwarePreference;
       resolvedAudioCodecLabel = webmOpusSupported ? 'Opus (48 kHz)' : 'Sin audio';
       warningMessage =
         'Este navegador no admite codificación MP4 nativa; se generará un archivo real en formato WebM (VP9/VP8 + Opus).';
@@ -769,6 +915,7 @@ export async function detectExportCapabilities(
       recommendedEngine = 'webcodecs-webm';
       resolvedFormat = 'webm';
       resolvedVideoCodecLabel = webmVp9Supported ? 'VP9 (WebCodecs)' : 'VP8 (WebCodecs)';
+      hardwareAccelerationUsed = (webmVp9Supported ? mp4Vp9Accel : webmVp8Accel) ?? hardwarePreference;
       resolvedAudioCodecLabel = webmOpusSupported ? 'Opus (48 kHz)' : 'Sin audio';
     } else if (mediaRecorderWebmMime) {
       recommendedEngine = 'mediarecorder-webm';
@@ -779,10 +926,16 @@ export async function detectExportCapabilities(
       recommendedEngine = 'webcodecs-mp4';
       resolvedFormat = 'mp4';
       resolvedVideoCodecLabel = `H.264 (${mp4H264CodecString})`;
+      hardwareAccelerationUsed = mp4H264Accel ?? hardwarePreference;
       resolvedAudioCodecLabel = mp4AacSupported ? 'AAC-LC (48 kHz)' : 'Opus';
       warningMessage = 'WebM no está soportado; se utilizará MP4 H.264 compatible.';
     }
   }
+
+  const resolvedAccelerationLabel = formatWebCodecsAccelerationLabel(
+    hardwarePreference,
+    hardwareAccelerationUsed,
+  );
 
   return {
     webCodecsAvailable,
@@ -797,9 +950,13 @@ export async function detectExportCapabilities(
     mediaRecorderAvailable,
     mediaRecorderMp4Mime,
     mediaRecorderWebmMime,
+    requestedHardwarePreference: hardwarePreference,
+    hardwareAccelerationUsed,
+    hardwareEncoderSupported,
     recommendedEngine,
     resolvedVideoCodecLabel,
     resolvedAudioCodecLabel,
+    resolvedAccelerationLabel,
     resolvedFormat,
     warningMessage,
   };

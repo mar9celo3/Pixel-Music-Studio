@@ -11,6 +11,7 @@ import {
   adaptTimelineClipsToAudioDuration,
   buildDemoTestComposition,
   computeEffectiveTimelineDuration,
+  computeTimelineCanvasSpan,
   createAudioClip,
   createCharacterClip,
   createEffectClip,
@@ -28,6 +29,7 @@ import {
   reorderTimelineTrack,
   resolveNonOverlappingTrackForClip,
   separateOverlappingTrackClips,
+  setTimelineVideoEnd,
   splitClipAtTime,
   trimClipLeft,
   trimClipRight,
@@ -103,6 +105,10 @@ export function useTimeline(options: UseTimelineOptions) {
 
   const effectiveDurationSec = useMemo(
     () => computeEffectiveTimelineDuration(timeline),
+    [timeline],
+  );
+  const canvasDurationSec = useMemo(
+    () => computeTimelineCanvasSpan(timeline),
     [timeline],
   );
 
@@ -266,7 +272,8 @@ export function useTimeline(options: UseTimelineOptions) {
 
   const seek = useCallback(
     (rawSec: number) => {
-      const clamped = Math.max(0, Math.min(effectiveDurationSec, Math.round(rawSec * 1000) / 1000));
+      const maxSeek = Math.max(effectiveDurationSec, canvasDurationSec);
+      const clamped = Math.max(0, Math.min(maxSeek, Math.round(rawSec * 1000) / 1000));
       playheadRef.current = clamped;
       setPlayheadSec(clamped);
 
@@ -276,7 +283,7 @@ export function useTimeline(options: UseTimelineOptions) {
         audioEngine.seek(mainClip.sourceTimeSec);
       }
     },
-    [audioEngine, effectiveDurationSec, subtitleBlocksById],
+    [audioEngine, canvasDurationSec, effectiveDurationSec, subtitleBlocksById],
   );
 
   const play = useCallback(() => {
@@ -1165,13 +1172,54 @@ export function useTimeline(options: UseTimelineOptions) {
   }, []);
   const zoomIn = useCallback(() => setPxPerSec((z) => Math.min(200, Math.round(z * 1.28))), []);
   const zoomOut = useCallback(() => setPxPerSec((z) => Math.max(12, Math.round(z / 1.28))), []);
+  const setVideoEndSec = useCallback(
+    (rawSec: number | null) => {
+      if (rawSec === null) {
+        history.commit((prev) => setTimelineVideoEnd(prev, null));
+        return null;
+      }
+      const cur = timelineRef.current;
+      const snap = computeSnappedTime(rawSec, {
+        snapEnabled: cur.snapEnabled,
+        snapMode: cur.snapMode,
+        playheadSec: playheadRef.current,
+        beatMarkersSec: cur.beatMarkersSec,
+        otherClips: cur.clips,
+      });
+      const finalSec = Math.max(0.5, Math.round(snap.snappedTimeSec * 1000) / 1000);
+      history.commit((prev) => setTimelineVideoEnd(prev, finalSec));
+      if (playheadRef.current > finalSec) {
+        playheadRef.current = finalSec;
+        setPlayheadSec(finalSec);
+      }
+      return finalSec;
+    },
+    [history],
+  );
+
+  const setVideoEndSecTransient = useCallback(
+    (rawSec: number) => {
+      const cur = timelineRef.current;
+      const snap = computeSnappedTime(rawSec, {
+        snapEnabled: cur.snapEnabled,
+        snapMode: cur.snapMode,
+        playheadSec: playheadRef.current,
+        beatMarkersSec: cur.beatMarkersSec,
+        otherClips: cur.clips,
+      });
+      const finalSec = Math.max(0.5, Math.round(snap.snappedTimeSec * 1000) / 1000);
+      history.updateGesture((prev) => setTimelineVideoEnd(prev, finalSec));
+    },
+    [history],
+  );
+
   const fitZoomToWidth = useCallback(
     (containerWidthPx: number) => {
       const avail = Math.max(260, containerWidthPx - 40);
-      const fitted = Math.max(12, Math.min(180, Math.floor(avail / Math.max(10, effectiveDurationSec))));
+      const fitted = Math.max(12, Math.min(180, Math.floor(avail / Math.max(10, canvasDurationSec))));
       setPxPerSec(fitted);
     },
-    [effectiveDurationSec],
+    [canvasDurationSec],
   );
 
   const selectedClips = useMemo(() => {
@@ -1184,6 +1232,7 @@ export function useTimeline(options: UseTimelineOptions) {
   return {
     timeline,
     effectiveDurationSec,
+    canvasDurationSec,
     playheadSec,
     isPlaying,
     selectedClipIds,
@@ -1243,6 +1292,8 @@ export function useTimeline(options: UseTimelineOptions) {
     shiftSelectedClips,
     selectAllInActiveTrack,
     fitDurationToAudio,
+    setVideoEndSec,
+    setVideoEndSecTransient,
     adaptClipsToAudio,
     adaptSingleClipToAudio,
     setSnapEnabled,

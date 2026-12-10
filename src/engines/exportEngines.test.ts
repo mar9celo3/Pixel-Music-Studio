@@ -10,6 +10,7 @@ import { computeExportStageViewport } from './VideoFrameRenderEngine';
 import {
   buildAudioBitrateCandidates,
   buildExportFileName,
+  buildHardwarePreferenceFallbackOrder,
   buildReviewCheckpoints,
   calculateExactFrameCount,
   computeAspectRatioLabel,
@@ -18,10 +19,19 @@ import {
   createDefaultExportConfig,
   estimateExportFileSize,
   estimateExportMemory,
+  formatWebCodecsAccelerationLabel,
   normalizeAudioEncoderBitrateBps,
   normalizeExportDimensions,
   validateExportProjectSnapshot,
 } from '../services/exportConfigService';
+import {
+  applyVerifiedHardwareEncoders,
+  buildFfmpegExportArgs,
+  encodePcmToWavBytes,
+  parseFfmpegEncodersOutput,
+  resolveFfmpegVideoEncoder,
+  validateFfmpegSessionRequest,
+} from '../services/ffmpegCommandBuilder';
 import { DEFAULT_SCENE_ANIMATION_SETTINGS } from '../services/sceneService';
 import { DEFAULT_SUBTITLE_STYLE } from '../services/subtitleStyleService';
 import {
@@ -157,9 +167,13 @@ describe('Stage 6 Export Config & Deterministic Timing', () => {
       mediaRecorderAvailable: false,
       mediaRecorderMp4Mime: null,
       mediaRecorderWebmMime: null,
+      requestedHardwarePreference: 'prefer-hardware',
+      hardwareAccelerationUsed: 'prefer-hardware',
+      hardwareEncoderSupported: false,
       recommendedEngine: 'unsupported',
       resolvedVideoCodecLabel: 'No disponible',
       resolvedAudioCodecLabel: 'Sin audio',
+      resolvedAccelerationLabel: 'GPU (Aceleración por hardware)',
       resolvedFormat: null,
       warningMessage: null,
     };
@@ -302,5 +316,145 @@ describe('Stage 6 Offline Audio Mix Schedule & Per-Frame Energy', () => {
     assert.deepEqual(buildAudioBitrateCandidates(256, 'mp4a.40.2'), [
       192_000, 160_000, 128_000, 96_000,
     ]);
+  });
+});
+
+describe('WebCodecs GPU/CPU Acceleration & Local FFmpeg AMD Windows Engine', () => {
+  it('defaults new export configs to WebCodecs GPU hardware acceleration first', () => {
+    const cfg = createDefaultExportConfig('Demo AMD', '16:9');
+    assert.equal(cfg.renderEngine, 'webcodecs');
+    assert.equal(cfg.hardwareAcceleration, 'prefer-hardware');
+    assert.equal(cfg.ffmpegEncoder, 'auto');
+
+    assert.deepEqual(buildHardwarePreferenceFallbackOrder('prefer-hardware'), [
+      'prefer-hardware',
+      'no-preference',
+      'prefer-software',
+    ]);
+    assert.deepEqual(buildHardwarePreferenceFallbackOrder('prefer-software'), [
+      'prefer-software',
+      'no-preference',
+    ]);
+    assert.match(
+      formatWebCodecsAccelerationLabel('prefer-hardware', 'prefer-hardware'),
+      /GPU/,
+    );
+    assert.match(
+      formatWebCodecsAccelerationLabel('prefer-software', 'prefer-software'),
+      /CPU/,
+    );
+  });
+
+  it('parses Windows FFmpeg encoders and prioritizes AMD AMF (h264_amf) automatically', () => {
+    const mockWinEncoders = [
+      'Encoders:',
+      ' V....D h264_amf             AMD AMF H.264 Encoder (codec h264)',
+      ' V....D hevc_amf             AMD AMF HEVC encoder (codec hevc)',
+      ' V..... libx264              libx264 H.264 / AVC (codec h264)',
+      ' V..... libvpx-vp9           libvpx VP9 (codec vp9)',
+      ' A..... aac                  AAC (codec aac)',
+      ' A..... libopus              libopus Opus (codec opus)',
+    ].join('\n');
+
+    const caps = parseFfmpegEncodersOutput(
+      mockWinEncoders,
+      'ffmpeg version 7.1-essentials_build-www.gyan.dev Copyright (c) 2000-2024',
+      'win32',
+    );
+    assert.equal(caps.ffmpegAvailable, true);
+    assert.equal(caps.ffmpegVersion, '7.1-essentials_build-www.gyan.dev');
+    assert.equal(caps.encoders.h264_amf, true);
+    assert.equal(caps.encoders.hevc_amf, true);
+    assert.equal(caps.recommendedMp4Encoder, 'h264_amf');
+
+    const resolvedAuto = resolveFfmpegVideoEncoder('auto', 'mp4', caps);
+    assert.equal(resolvedAuto.encoder, 'h264_amf');
+    assert.equal(resolvedAuto.isGpuHardware, true);
+    assert.equal(resolvedAuto.fallbackNote, null);
+
+    const resolvedWebm = resolveFfmpegVideoEncoder('auto', 'webm', caps);
+    assert.equal(resolvedWebm.encoder, 'libvpx-vp9');
+    assert.equal(resolvedWebm.isGpuHardware, false);
+
+    // When compiled-in GPU encoders fail runtime hardware probe, auto falls back cleanly to libx264
+    const cpuOnlyCaps = applyVerifiedHardwareEncoders(caps, {
+      h264_amf: false,
+      hevc_amf: false,
+      h264_nvenc: false,
+      h264_qsv: false,
+    });
+    assert.equal(cpuOnlyCaps.recommendedMp4Encoder, 'libx264');
+    assert.equal(resolveFfmpegVideoEncoder('auto', 'mp4', cpuOnlyCaps).encoder, 'libx264');
+  });
+
+  it('builds safe AMD h264_amf CLI arguments with audio and faststart', () => {
+    const req = validateFfmpegSessionRequest({
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      format: 'mp4',
+      videoBitrateBps: 10_000_000,
+      audioBitrateKbps: 192,
+      includeAudio: true,
+      encoder: 'h264_amf',
+      quality: 'high',
+    });
+
+    const args = buildFfmpegExportArgs({
+      request: req,
+      resolvedEncoder: 'h264_amf',
+      audioWavPath: '/tmp/audio.wav',
+      outputPath: '/tmp/output.mp4',
+    });
+
+    assert.ok(args.includes('h264_amf'));
+    assert.ok(args.includes('-usage'));
+    assert.ok(args.includes('transcoding'));
+    assert.ok(args.includes('-pix_fmt'));
+    assert.ok(args.includes('yuv420p'));
+    assert.ok(args.includes('-movflags'));
+    assert.ok(args.includes('+faststart'));
+    assert.ok(args.includes('-c:a'));
+    assert.ok(args.includes('aac'));
+    assert.equal(args[args.length - 1], '/tmp/output.mp4');
+  });
+
+  it('rejects untrusted or out-of-range FFmpeg session requests cleanly', () => {
+    assert.throws(() =>
+      validateFfmpegSessionRequest({
+        width: 1921, // odd dimension rejected
+        height: 1080,
+        fps: 30,
+        format: 'mp4',
+        videoBitrateBps: 8_000_000,
+        audioBitrateKbps: 192,
+        includeAudio: false,
+        encoder: 'auto',
+        quality: 'high',
+      }),
+    );
+    assert.throws(() =>
+      validateFfmpegSessionRequest({
+        width: 1280,
+        height: 720,
+        fps: 30,
+        format: 'mp4',
+        videoBitrateBps: 8_000_000,
+        audioBitrateKbps: 192,
+        includeAudio: false,
+        encoder: 'h264_amf; rm -rf /',
+        quality: 'high',
+      }),
+    );
+  });
+
+  it('encodes stereo PCM buffers into a valid 16-bit RIFF/WAVE header and payload', () => {
+    const left = new Float32Array([0, 0.5, -0.5, 1.0]);
+    const right = new Float32Array([0, -0.25, 0.25, -1.0]);
+    const wav = encodePcmToWavBytes(left, right, 48000);
+    assert.equal(wav.byteLength, 44 + 4 * 4);
+    assert.equal(String.fromCharCode(wav[0], wav[1], wav[2], wav[3]), 'RIFF');
+    assert.equal(String.fromCharCode(wav[8], wav[9], wav[10], wav[11]), 'WAVE');
+    assert.equal(String.fromCharCode(wav[36], wav[37], wav[38], wav[39]), 'data');
   });
 });

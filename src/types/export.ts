@@ -28,6 +28,40 @@ export type ExportContainerFormat = 'mp4' | 'webm';
 
 export type ExportAudioBitrateKbps = 96 | 128 | 192 | 256 | 320;
 
+export type ExportHardwarePreference = 'prefer-hardware' | 'prefer-software' | 'no-preference';
+
+export type ExportRenderEngineMode = 'webcodecs' | 'local-ffmpeg';
+
+export type FfmpegEncoderId =
+  | 'auto'
+  | 'h264_amf'
+  | 'hevc_amf'
+  | 'h264_nvenc'
+  | 'h264_qsv'
+  | 'libx264'
+  | 'libvpx-vp9';
+
+export interface LocalFfmpegCapabilities {
+  serverReachable: boolean;
+  ffmpegAvailable: boolean;
+  ffmpegVersion: string | null;
+  platform: string | null;
+  encoders: {
+    h264_amf: boolean;
+    hevc_amf: boolean;
+    h264_nvenc: boolean;
+    h264_qsv: boolean;
+    libx264: boolean;
+    libvpx_vp9: boolean;
+    aac: boolean;
+    libopus: boolean;
+  };
+  recommendedMp4Encoder: Exclude<FfmpegEncoderId, 'auto'> | null;
+  recommendedWebmEncoder: Exclude<FfmpegEncoderId, 'auto'> | null;
+  recommendedLabel: string;
+  installHint: string | null;
+}
+
 export type ExportJobStatus =
   | 'idle'
   | 'preparing'
@@ -87,6 +121,12 @@ export interface ExportVideoConfig {
   includeAudio: boolean;
   audioBitrateKbps: ExportAudioBitrateKbps;
   audioSampleRateHz: 48000;
+  /** Browser WebCodecs vs local FFmpeg server (AMD AMF / GPU / CPU) */
+  renderEngine: ExportRenderEngineMode;
+  /** WebCodecs hardware acceleration selector (GPU vs CPU vs Auto) */
+  hardwareAcceleration: ExportHardwarePreference;
+  /** Preferred FFmpeg encoder when renderEngine === 'local-ffmpeg' */
+  ffmpegEncoder: FfmpegEncoderId;
   /** Optional range export (used by 3-second preview sample without mutating the timeline) */
   rangeStartSec?: number;
   rangeDurationSec?: number;
@@ -106,10 +146,23 @@ export interface CodecSupportReport {
   mediaRecorderAvailable: boolean;
   mediaRecorderMp4Mime: string | null;
   mediaRecorderWebmMime: string | null;
+  /** Requested WebCodecs hardwareAcceleration preference */
+  requestedHardwarePreference: ExportHardwarePreference;
+  /** Resolved hardwareAcceleration actually accepted by VideoEncoder.isConfigSupported */
+  hardwareAccelerationUsed: ExportHardwarePreference;
+  /** Whether hardware-accelerated WebCodecs H.264/VP9 reported supported on this device */
+  hardwareEncoderSupported: boolean;
   /** Best real encoding strategy available for the requested format */
-  recommendedEngine: 'webcodecs-mp4' | 'webcodecs-webm' | 'mediarecorder-mp4' | 'mediarecorder-webm' | 'unsupported';
+  recommendedEngine:
+    | 'webcodecs-mp4'
+    | 'webcodecs-webm'
+    | 'mediarecorder-mp4'
+    | 'mediarecorder-webm'
+    | 'ffmpeg-local'
+    | 'unsupported';
   resolvedVideoCodecLabel: string;
   resolvedAudioCodecLabel: string;
+  resolvedAccelerationLabel: string;
   resolvedFormat: ExportContainerFormat | null;
   warningMessage: string | null;
 }
@@ -158,6 +211,7 @@ export interface ExportVideoResult {
   engineUsed: CodecSupportReport['recommendedEngine'];
   videoCodecLabel: string;
   audioCodecLabel: string;
+  accelerationLabel?: string;
   width: number;
   height: number;
   fps: ExportFps;

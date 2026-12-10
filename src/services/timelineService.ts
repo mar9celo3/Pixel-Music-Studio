@@ -10,6 +10,7 @@ import type { SubtitleBlock } from '../types/subtitle';
 import {
   DEFAULT_TIMELINE_DURATION_SEC,
   MIN_CLIP_DURATION_SEC,
+  MIN_VIDEO_END_SEC,
   TRACK_TYPE_META,
   type OverlayShapeType,
   type TimelineClip,
@@ -136,6 +137,7 @@ export function createDefaultTimelineTracks(): TimelineTrack[] {
 export function createEmptyTimelineData(): TimelineProjectData {
   return {
     durationSec: DEFAULT_TIMELINE_DURATION_SEC,
+    videoEndSec: null,
     tracks: createDefaultTimelineTracks(),
     clips: [],
     beatMarkersSec: [],
@@ -170,8 +172,16 @@ export function normalizeTimelineData(raw?: Partial<TimelineProjectData> | null)
       })
     : [];
 
+  const normalizedVideoEnd =
+    typeof raw.videoEndSec === 'number' &&
+    Number.isFinite(raw.videoEndSec) &&
+    raw.videoEndSec >= MIN_VIDEO_END_SEC
+      ? roundSec(raw.videoEndSec)
+      : null;
+
   return {
     durationSec: Math.max(10, Number.isFinite(raw.durationSec) ? Number(raw.durationSec) : base.durationSec),
+    videoEndSec: normalizedVideoEnd,
     tracks,
     clips,
     beatMarkersSec: Array.isArray(raw.beatMarkersSec) ? raw.beatMarkersSec : [],
@@ -181,9 +191,53 @@ export function normalizeTimelineData(raw?: Partial<TimelineProjectData> | null)
   };
 }
 
+/**
+ * Full scrollable span of the timeline canvas (always includes all clips even past a final cut).
+ */
+export function computeTimelineCanvasSpan(timeline: TimelineProjectData): number {
+  const maxClipEnd = timeline.clips.reduce((acc, c) => Math.max(acc, c.endSec), 0);
+  const videoEnd =
+    typeof timeline.videoEndSec === 'number' && Number.isFinite(timeline.videoEndSec)
+      ? Math.ceil(timeline.videoEndSec + 2)
+      : 0;
+  return Math.max(timeline.durationSec, Math.ceil(maxClipEnd + 2), videoEnd);
+}
+
+/**
+ * Effective final duration of the video for playback stop & Stage 6 MP4/WebM export.
+ * When the user sets a Final Cut (`videoEndSec`), that exact timestamp becomes the complete video duration.
+ */
 export function computeEffectiveTimelineDuration(timeline: TimelineProjectData): number {
+  if (
+    typeof timeline.videoEndSec === 'number' &&
+    Number.isFinite(timeline.videoEndSec) &&
+    timeline.videoEndSec >= MIN_VIDEO_END_SEC
+  ) {
+    return roundSec(timeline.videoEndSec);
+  }
   const maxClipEnd = timeline.clips.reduce((acc, c) => Math.max(acc, c.endSec), 0);
   return Math.max(timeline.durationSec, Math.ceil(maxClipEnd + 2));
+}
+
+/**
+ * Pure immutable update for setting or clearing the final video cut point.
+ */
+export function setTimelineVideoEnd(
+  timeline: TimelineProjectData,
+  rawEndSec: number | null,
+): TimelineProjectData {
+  if (rawEndSec === null || !Number.isFinite(rawEndSec)) {
+    return {
+      ...timeline,
+      videoEndSec: null,
+    };
+  }
+  const clamped = roundSec(Math.max(MIN_VIDEO_END_SEC, rawEndSec));
+  return {
+    ...timeline,
+    videoEndSec: clamped,
+    durationSec: Math.max(timeline.durationSec, Math.ceil(clamped + 2)),
+  };
 }
 
 export function createAudioClip(params: {

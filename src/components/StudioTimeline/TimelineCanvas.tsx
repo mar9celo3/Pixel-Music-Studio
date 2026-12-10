@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Flag,
   Image as ImageIcon,
   Layers,
   Lock,
@@ -38,12 +39,16 @@ import { TIMELINE_DRAG_MIME, type DraggedTimelineResource } from './ResourceLibr
 interface TimelineCanvasProps {
   timeline: TimelineProjectData;
   effectiveDurationSec: number;
+  canvasDurationSec: number;
   playheadSec: number;
   pxPerSec: number;
   selectedClipIds: string[];
   activeTrackId: string;
   waveform: WaveformData | null;
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
+  isPickingFinalCut: boolean;
+  onPickFinalCutSec: (sec: number) => void;
+  onDragFinalCutSec: (sec: number) => void;
   onSeek: (sec: number) => void;
   onSelectClips: (ids: string[]) => void;
   onSelectTrack: (trackId: string) => void;
@@ -143,12 +148,16 @@ function WaveformStrip({
 export function TimelineCanvas({
   timeline,
   effectiveDurationSec,
+  canvasDurationSec,
   playheadSec,
   pxPerSec,
   selectedClipIds,
   activeTrackId,
   waveform,
   scrollContainerRef,
+  isPickingFinalCut,
+  onPickFinalCutSec,
+  onDragFinalCutSec,
   onSeek,
   onSelectClips,
   onSelectTrack,
@@ -171,6 +180,7 @@ export function TimelineCanvas({
   const [renameDraft, setRenameDraft] = useState('');
   const [addTrackMenuOpen, setAddTrackMenuOpen] = useState(false);
   const [dragOverTrackId, setDragOverTrackId] = useState<string | null>(null);
+  const [hoverFinalCutSec, setHoverFinalCutSec] = useState<number | null>(null);
   const [marqueeBox, setMarqueeBox] = useState<{
     startX: number;
     startY: number;
@@ -262,17 +272,22 @@ export function TimelineCanvas({
     });
   }, [scrollContainerRef]);
 
-  const totalWidthPx = Math.max(640, Math.ceil(effectiveDurationSec * pxPerSec) + 80);
+  const spanSec = Math.max(canvasDurationSec, effectiveDurationSec);
+  const totalWidthPx = Math.max(640, Math.ceil(spanSec * pxPerSec) + 80);
+  const videoEndSec =
+    typeof timeline.videoEndSec === 'number' && Number.isFinite(timeline.videoEndSec)
+      ? timeline.videoEndSec
+      : null;
 
   // Compute smart ruler tick step based on pxPerSec
   const majorTickSec = pxPerSec >= 90 ? 1 : pxPerSec >= 40 ? 2 : pxPerSec >= 22 ? 5 : 10;
   const ticks = useMemo(() => {
     const arr: number[] = [];
-    for (let s = 0; s <= effectiveDurationSec; s += majorTickSec) {
+    for (let s = 0; s <= spanSec; s += majorTickSec) {
       arr.push(s);
     }
     return arr;
-  }, [effectiveDurationSec, majorTickSec]);
+  }, [spanSec, majorTickSec]);
 
   const xToTimeSec = useCallback(
     (clientX: number) => {
@@ -280,19 +295,42 @@ export function TimelineCanvas({
       if (!container) return 0;
       const rect = container.getBoundingClientRect();
       const relX = Math.max(0, clientX - rect.left);
-      return Math.max(0, Math.min(effectiveDurationSec, relX / pxPerSec));
+      return Math.max(0, Math.min(spanSec, relX / pxPerSec));
     },
-    [effectiveDurationSec, pxPerSec],
+    [spanSec, pxPerSec],
   );
 
-  // Ruler scrubbing (click + drag)
+  // Ruler scrubbing (click + drag) or direct Final Cut placement when in picking mode
   const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (isPickingFinalCut) {
+      e.stopPropagation();
+      onPickFinalCutSec(Math.max(0.5, xToTimeSec(e.clientX)));
+      setHoverFinalCutSec(null);
+      return;
+    }
     onSeek(xToTimeSec(e.clientX));
     const onMove = (mv: PointerEvent) => onSeek(xToTimeSec(mv.clientX));
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  // Dragging the active Final Cut handle on the ruler
+  const handleFinalCutHandlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onBeginGesture();
+    const onMove = (mv: PointerEvent) => {
+      onDragFinalCutSec(Math.max(0.5, xToTimeSec(mv.clientX)));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      onEndGesture();
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -386,8 +424,15 @@ export function TimelineCanvas({
     window.addEventListener('pointerup', onUp);
   };
 
-  // Marquee multi-select on empty lane background
+  // Marquee multi-select on empty lane background (or direct Final Cut click when picking)
   const handleLanesBackgroundPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isPickingFinalCut) {
+      e.preventDefault();
+      e.stopPropagation();
+      onPickFinalCutSec(Math.max(0.5, xToTimeSec(e.clientX)));
+      setHoverFinalCutSec(null);
+      return;
+    }
     if ((e.target as HTMLElement).closest('[data-clip-id]')) return;
     const container = lanesContainerRef.current;
     if (!container) return;
@@ -769,15 +814,33 @@ export function TimelineCanvas({
           <div
             ref={lanesContainerRef}
             style={{ width: `${totalWidthPx}px` }}
+            onPointerDownCapture={(e) => {
+              if (!isPickingFinalCut) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onPickFinalCutSec(Math.max(0.5, xToTimeSec(e.clientX)));
+              setHoverFinalCutSec(null);
+            }}
+            onPointerMove={(e) => {
+              if (!isPickingFinalCut) return;
+              setHoverFinalCutSec(Math.max(0.5, xToTimeSec(e.clientX)));
+            }}
+            onPointerLeave={() => {
+              if (hoverFinalCutSec !== null) setHoverFinalCutSec(null);
+            }}
             onPointerDown={handleLanesBackgroundPointerDown}
-            className="relative min-h-full select-none"
+            className={`relative min-h-full select-none ${
+              isPickingFinalCut ? 'cursor-crosshair' : ''
+            }`}
           >
             {/* STICKY TIME RULER */}
             <div
               onPointerDown={handleRulerPointerDown}
               data-testid="timeline-ruler"
               style={{ height: `${RULER_HEIGHT}px` }}
-              className="sticky top-0 z-30 cursor-ew-resize border-b border-[#233048] bg-[#0e1526]"
+              className={`sticky top-0 z-30 border-b border-[#233048] bg-[#0e1526] ${
+                isPickingFinalCut ? 'cursor-crosshair ring-1 ring-inset ring-[#fb923c]/60' : 'cursor-ew-resize'
+              }`}
             >
               {ticks.map((sec) => (
                 <div
@@ -1010,6 +1073,55 @@ export function TimelineCanvas({
               />
             )}
 
+            {/* SHADED REGION AFTER FINAL VIDEO CUT */}
+            {videoEndSec !== null && (
+              <div
+                aria-hidden="true"
+                data-testid="timeline-final-cut-shaded"
+                style={{
+                  left: `${videoEndSec * pxPerSec}px`,
+                  top: `${RULER_HEIGHT}px`,
+                  right: 0,
+                  bottom: 0,
+                  backgroundImage:
+                    'repeating-linear-gradient(-45deg, rgba(15, 23, 42, 0.72) 0 6px, rgba(245, 158, 11, 0.08) 6px 12px)',
+                }}
+                className="pointer-events-none absolute z-20 border-l border-[#f59e0b]/40 bg-[#050811]/65"
+              />
+            )}
+
+            {/* ACTIVE FINAL VIDEO CUT LINE & DRAGGABLE HANDLE */}
+            {videoEndSec !== null && (
+              <div
+                data-testid="timeline-final-cut-marker"
+                style={{ left: `${videoEndSec * pxPerSec}px` }}
+                className="pointer-events-none absolute top-0 bottom-0 z-30 w-0.5 bg-[#fb923c] shadow-[0_0_8px_rgba(251,146,60,0.7)]"
+              >
+                <div
+                  data-testid="timeline-final-cut-handle"
+                  onPointerDown={handleFinalCutHandlePointerDown}
+                  title={`Corte final del video: ${formatAudioTime(videoEndSec)} (arrastra para ajustar)`}
+                  className="pointer-events-auto absolute top-0.5 -left-1 inline-flex -translate-x-1/2 cursor-ew-resize items-center gap-1 rounded border border-[#fed7aa]/80 bg-[#c2410c] px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold text-white shadow-md hover:bg-[#ea580c] whitespace-nowrap"
+                >
+                  <Flag className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  <span>FIN {formatAudioTime(videoEndSec)}</span>
+                </div>
+              </div>
+            )}
+
+            {/* LIVE HOVER GUIDE WHILE PICKING FINAL CUT */}
+            {isPickingFinalCut && hoverFinalCutSec !== null && (
+              <div
+                aria-hidden="true"
+                style={{ left: `${hoverFinalCutSec * pxPerSec}px` }}
+                className="pointer-events-none absolute top-0 bottom-0 z-40 w-0.5 border-l border-dashed border-[#fbbf24] bg-[#fbbf24]/80"
+              >
+                <div className="absolute top-0.5 left-1.5 rounded bg-[#f59e0b] px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold text-[#0a0e17] shadow whitespace-nowrap">
+                  Corte final: {formatAudioTime(hoverFinalCutSec)}
+                </div>
+              </div>
+            )}
+
             {/* PLAYHEAD VERTICAL INDICATOR */}
             <div
               data-testid="timeline-playhead"
@@ -1029,8 +1141,27 @@ export function TimelineCanvas({
           className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1c263b] bg-[#0a0f1c] px-3 py-1.5 text-[10px] text-[#8ea1be]"
         >
           <span className="font-mono-tabular">
-            Duración total: <strong className="text-[#eef3fb]">{formatAudioTime(effectiveDurationSec)}</strong> ·
-            Ctrl+Rueda para zoom
+            {isPickingFinalCut ? (
+              <strong className="text-[#fbbf24]">
+                Modo Corte Final: haz clic en la línea de tiempo donde termina el video (Esc para cancelar)
+              </strong>
+            ) : videoEndSec !== null ? (
+              <>
+                Duración final del video:{' '}
+                <strong data-testid="timeline-final-duration-readout" className="text-[#fbbf24]">
+                  {formatAudioTime(effectiveDurationSec)}
+                </strong>{' '}
+                <span className="text-[#fb923c]">(corte final activo)</span> · Ctrl+Rueda para zoom
+              </>
+            ) : (
+              <>
+                Duración total:{' '}
+                <strong data-testid="timeline-final-duration-readout" className="text-[#eef3fb]">
+                  {formatAudioTime(effectiveDurationSec)}
+                </strong>{' '}
+                · Ctrl+Rueda para zoom
+              </>
+            )}
           </span>
           <div className="flex items-center gap-1.5">
             <span className="text-[#9fb0cb]">Zoom</span>

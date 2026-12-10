@@ -26,6 +26,16 @@ import {
   resolveSupportedAudioEncoderConfig,
   validateExportProjectSnapshot,
 } from '../services/exportConfigService';
+import { encodePcmToWavBytes } from '../services/ffmpegCommandBuilder';
+import {
+  abortLocalFfmpegSession,
+  downloadLocalFfmpegVideoBlob,
+  fetchLocalFfmpegCapabilities,
+  finishLocalFfmpegSession,
+  pushLocalFfmpegFrameBatch,
+  startLocalFfmpegSession,
+  uploadLocalFfmpegAudioWav,
+} from '../services/localFfmpegService';
 import {
   EXPORT_STATUS_LABELS_ES,
   type CodecSupportReport,
@@ -354,6 +364,7 @@ async function runWebCodecsExport(params: {
       bitrate: config.videoBitrateBps,
       framerate: config.fps,
       latencyMode: 'quality',
+      hardwareAcceleration: capabilities.hardwareAccelerationUsed,
       ...(mp4MuxerVideoCodec === 'avc' && isMp4 ? { avc: { format: 'avc' as const } } : {}),
     };
     videoEncoder.configure(videoConfig);
@@ -541,6 +552,7 @@ async function runWebCodecsExport(params: {
       engineUsed: capabilities.recommendedEngine,
       videoCodecLabel,
       audioCodecLabel: useAudioTrack ? audioCodecLabel : 'Sin audio',
+      accelerationLabel: capabilities.resolvedAccelerationLabel,
       width,
       height,
       fps: config.fps,
@@ -773,8 +785,290 @@ async function runMediaRecorderFallbackExport(params: {
   }
 }
 
+function captureCanvasRgbaBytes(
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+): Uint8Array {
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return new Uint8Array(
+    imageData.data.buffer,
+    imageData.data.byteOffset,
+    imageData.data.byteLength,
+  );
+}
+
+function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
+  if (chunks.length === 1) return chunks[0];
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
 /**
- * Main controlled 13-step export entry point.
+ * Local FFmpeg streaming export engine (supports AMD AMF GPU `h264_amf` / `hevc_amf`
+ * on Windows, NVIDIA NVENC, Intel QSV, and CPU `libx264` / `libvpx-vp9`).
+ */
+async function runLocalFfmpegExport(params: {
+  snapshot: ExportCompositionSnapshot;
+  config: ExportVideoConfig;
+  width: number;
+  height: number;
+  rangeStartSec: number;
+  durationSec: number;
+  totalFrames: number;
+  mixedAudio: AudioBuffer | null;
+  startedAtMs: number;
+  callbacks: VideoExportCallbacks;
+  signal: AbortSignal;
+}): Promise<ExportVideoResult> {
+  const {
+    snapshot,
+    config,
+    width,
+    height,
+    rangeStartSec,
+    durationSec,
+    totalFrames,
+    mixedAudio,
+    startedAtMs,
+    callbacks,
+    signal,
+  } = params;
+
+  const format: ExportContainerFormat = config.format;
+  const mimeType = format === 'mp4' ? 'video/mp4' : 'video/webm';
+
+  let sessionId: string | null = null;
+  let renderer: OfflineVideoRenderer | null = null;
+  let finishedSuccessfully = false;
+  const handlePageHide = () => {
+    if (sessionId && !finishedSuccessfully) {
+      try {
+        void fetch(`/api/export/session/${encodeURIComponent(sessionId)}`, {
+          method: 'DELETE',
+          keepalive: true,
+        });
+      } catch {
+        // ignore unload cleanup error
+      }
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', handlePageHide);
+  }
+
+  try {
+    const started = await startLocalFfmpegSession(
+      {
+        width,
+        height,
+        fps: config.fps,
+        format,
+        videoBitrateBps: config.videoBitrateBps,
+        audioBitrateKbps: config.audioBitrateKbps,
+        includeAudio: Boolean(mixedAudio && config.includeAudio),
+        encoder: config.ffmpegEncoder,
+        quality: config.quality,
+      },
+      signal,
+    );
+    sessionId = started.sessionId;
+
+    // Upload lossless 16-bit PCM stereo WAV track first so FFmpeg muxes video+audio in one pass
+    const hasAudioTrack = Boolean(mixedAudio && config.includeAudio);
+    if (hasAudioTrack && mixedAudio) {
+      callbacks.onProgress(
+        buildProgress(
+          'processing-audio',
+          `Transfiriendo pista de audio a FFmpeg local (${started.resolvedEncoderLabel})...`,
+          0,
+          totalFrames,
+          10,
+          startedAtMs,
+        ),
+      );
+      const ch0 = mixedAudio.getChannelData(0);
+      const ch1 = mixedAudio.numberOfChannels > 1 ? mixedAudio.getChannelData(1) : ch0;
+      const wavBytes = encodePcmToWavBytes(ch0, ch1, mixedAudio.sampleRate);
+      await uploadLocalFfmpegAudioWav(sessionId, wavBytes, signal);
+    }
+    throwIfAborted(signal);
+
+    const audioEnvelope = extractOfflineAudioEnvelope(
+      mixedAudio,
+      config.fps,
+      totalFrames,
+      rangeStartSec,
+    );
+
+    renderer = new OfflineVideoRenderer(snapshot, {
+      width,
+      height,
+      fps: config.fps,
+      framingMode: config.framingMode,
+      pixelScalingMode: config.pixelScalingMode,
+      audioEnvelope,
+      willReadFrequently: true,
+    });
+
+    const canvas = renderer.getCanvas();
+    const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('No se pudo leer el contexto 2D del lienzo de renderizado.');
+    }
+
+    const pendingBatch: Uint8Array[] = [];
+    let pendingBytes = 0;
+    const MAX_BATCH_BYTES = 4 * 1024 * 1024;
+    const MAX_BATCH_FRAMES = 12;
+    let lastProgressEmitMs = 0;
+
+    const flushBatch = async () => {
+      if (pendingBatch.length === 0 || !sessionId) return;
+      const merged = concatUint8Arrays(pendingBatch);
+      pendingBatch.length = 0;
+      pendingBytes = 0;
+      await pushLocalFfmpegFrameBatch(sessionId, merged, signal);
+    };
+
+    for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
+      throwIfAborted(signal);
+
+      const timeSec = computeFrameTimestampSec(
+        frameIdx,
+        totalFrames,
+        durationSec,
+        config.fps,
+        rangeStartSec,
+      );
+      renderer.renderAt(timeSec);
+
+      const rgbaBytes = captureCanvasRgbaBytes(canvas, ctx);
+      pendingBatch.push(rgbaBytes);
+      pendingBytes += rgbaBytes.byteLength;
+
+      const isLast = frameIdx === totalFrames - 1;
+      if (
+        pendingBatch.length >= MAX_BATCH_FRAMES ||
+        pendingBytes >= MAX_BATCH_BYTES ||
+        isLast
+      ) {
+        await flushBatch();
+      }
+
+      const now = performance.now();
+      if (frameIdx === 0 || isLast || now - lastProgressEmitMs >= 140) {
+        lastProgressEmitMs = now;
+        const pct = 12 + ((frameIdx + 1) / totalFrames) * 76;
+        callbacks.onProgress(
+          buildProgress(
+            'rendering-frames',
+            `Codificando con ${started.resolvedEncoderLabel} · fotograma ${frameIdx + 1} de ${totalFrames}`,
+            frameIdx + 1,
+            totalFrames,
+            pct,
+            startedAtMs,
+          ),
+        );
+        if (callbacks.onPreviewCanvasFrame) {
+          callbacks.onPreviewCanvasFrame(canvas, frameIdx);
+        }
+        await yieldToMainThread();
+      }
+    }
+
+    throwIfAborted(signal);
+
+    callbacks.onProgress(
+      buildProgress(
+        'encoding',
+        `Finalizando codificación ${started.resolvedEncoderLabel}...`,
+        totalFrames,
+        totalFrames,
+        91,
+        startedAtMs,
+      ),
+    );
+
+    const finished = await finishLocalFfmpegSession(sessionId, signal);
+    throwIfAborted(signal);
+
+    callbacks.onProgress(
+      buildProgress(
+        'finalizing',
+        `Preparando descarga ${format.toUpperCase()} desde FFmpeg local...`,
+        totalFrames,
+        totalFrames,
+        96,
+        startedAtMs,
+      ),
+    );
+
+    const blob = await downloadLocalFfmpegVideoBlob(sessionId, mimeType, signal);
+    if (blob.size < 256) {
+      throw new Error('FFmpeg local generó un archivo vacío.');
+    }
+
+    finishedSuccessfully = true;
+    const fileName = buildExportFileName(config.fileName, format, Boolean(config.isSample));
+    const objectUrl = URL.createObjectURL(blob);
+
+    callbacks.onProgress(
+      buildProgress(
+        'completed',
+        `Archivo ${fileName} listo (${finished.encoderLabel}).`,
+        totalFrames,
+        totalFrames,
+        100,
+        startedAtMs,
+      ),
+    );
+
+    const audioCodecLabel = finished.hasAudioTrack
+      ? format === 'mp4'
+        ? `AAC ${config.audioBitrateKbps} kbps (48 kHz)`
+        : `Opus ${config.audioBitrateKbps} kbps (48 kHz)`
+      : 'Sin audio';
+
+    return {
+      blob,
+      objectUrl,
+      fileName,
+      mimeType,
+      format,
+      engineUsed: 'ffmpeg-local',
+      videoCodecLabel: `FFmpeg (${finished.encoderUsed})`,
+      audioCodecLabel,
+      accelerationLabel: finished.encoderLabel,
+      width,
+      height,
+      fps: config.fps,
+      durationSec,
+      totalFrames,
+      fileSizeBytes: blob.size,
+      hasAudioTrack: finished.hasAudioTrack,
+      isSample: Boolean(config.isSample),
+      createdAt: Date.now(),
+    };
+  } finally {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', handlePageHide);
+    }
+    renderer?.dispose();
+    if (sessionId && !finishedSuccessfully) {
+      void abortLocalFfmpegSession(sessionId);
+    }
+  }
+}
+
+/**
+ * Main controlled export entry point.
  * Operates exclusively on an immutable logical copy (`snapshot`) so the live project is never modified.
  */
 export async function runVideoExportPipeline(
@@ -795,11 +1089,15 @@ export async function runVideoExportPipeline(
   );
   const totalFrames = calculateExactFrameCount(durationSec, config.fps);
 
+  const isLocalFfmpeg = config.renderEngine === 'local-ffmpeg';
+
   // Step 1: Prepare & probe capabilities
   callbacks.onProgress(
     buildProgress(
       'preparing',
-      'Validando composición y verificando códecs del navegador...',
+      isLocalFfmpeg
+        ? 'Validando composición y conectando con FFmpeg local...'
+        : 'Validando composición y verificando aceleración WebCodecs...',
       0,
       totalFrames,
       2,
@@ -808,16 +1106,27 @@ export async function runVideoExportPipeline(
   );
   throwIfAborted(signal);
 
-  const capabilities = await detectExportCapabilities(
-    width,
-    height,
-    config.fps,
-    config.videoBitrateBps,
-    config.format,
-  );
+  const [capabilities, localFfmpegCaps] = await Promise.all([
+    isLocalFfmpeg
+      ? Promise.resolve(null)
+      : detectExportCapabilities(
+          width,
+          height,
+          config.fps,
+          config.videoBitrateBps,
+          config.format,
+          config.hardwareAcceleration,
+        ),
+    isLocalFfmpeg ? fetchLocalFfmpegCapabilities(false) : Promise.resolve(null),
+  ]);
   throwIfAborted(signal);
 
-  const issues = validateExportProjectSnapshot(snapshot, { ...config, width, height }, capabilities);
+  const issues = validateExportProjectSnapshot(
+    snapshot,
+    { ...config, width, height },
+    capabilities,
+    localFfmpegCaps,
+  );
   const blockingError = issues.find((i) => i.severity === 'error');
   if (blockingError) {
     throw new Error(`${blockingError.title}: ${blockingError.detail}`);
@@ -863,10 +1172,28 @@ export async function runVideoExportPipeline(
   }
   throwIfAborted(signal);
 
-  // Step 4: Execute deterministic WebCodecs export (or MediaRecorder fallback if WebCodecs unavailable)
+  // Step 4A: Local FFmpeg streaming mode (AMD AMF GPU / NVENC / QSV / CPU)
+  if (isLocalFfmpeg) {
+    return runLocalFfmpegExport({
+      snapshot,
+      config: { ...config, width, height },
+      width,
+      height,
+      rangeStartSec,
+      durationSec,
+      totalFrames,
+      mixedAudio,
+      startedAtMs,
+      callbacks,
+      signal,
+    });
+  }
+
+  // Step 4B: Deterministic WebCodecs export (with GPU/CPU hardwareAcceleration) or MediaRecorder fallback
   if (
-    capabilities.recommendedEngine === 'webcodecs-mp4' ||
-    capabilities.recommendedEngine === 'webcodecs-webm'
+    capabilities &&
+    (capabilities.recommendedEngine === 'webcodecs-mp4' ||
+      capabilities.recommendedEngine === 'webcodecs-webm')
   ) {
     return runWebCodecsExport({
       snapshot,
@@ -885,8 +1212,9 @@ export async function runVideoExportPipeline(
   }
 
   if (
-    capabilities.recommendedEngine === 'mediarecorder-mp4' ||
-    capabilities.recommendedEngine === 'mediarecorder-webm'
+    capabilities &&
+    (capabilities.recommendedEngine === 'mediarecorder-mp4' ||
+      capabilities.recommendedEngine === 'mediarecorder-webm')
   ) {
     return runMediaRecorderFallbackExport({
       snapshot,

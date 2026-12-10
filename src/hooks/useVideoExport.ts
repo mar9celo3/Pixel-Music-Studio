@@ -19,6 +19,7 @@ import {
   normalizeExportDimensions,
   validateExportProjectSnapshot,
 } from '../services/exportConfigService';
+import { fetchLocalFfmpegCapabilities } from '../services/localFfmpegService';
 import {
   EXPORT_STATUS_LABELS_ES,
   QUALITY_PROFILES,
@@ -27,11 +28,15 @@ import {
   type ExportCompositionSnapshot,
   type ExportContainerFormat,
   type ExportFps,
+  type ExportHardwarePreference,
   type ExportProgressState,
   type ExportQualityProfileId,
+  type ExportRenderEngineMode,
   type ExportReviewCheckpoint,
   type ExportVideoConfig,
   type ExportVideoResult,
+  type FfmpegEncoderId,
+  type LocalFfmpegCapabilities,
   type ResolutionPresetOption,
   type SocialExportPreset,
 } from '../types/export';
@@ -95,6 +100,9 @@ export function useVideoExport(options: UseVideoExportOptions) {
   );
   const [capabilities, setCapabilities] = useState<CodecSupportReport | null>(null);
   const [isProbingCapabilities, setIsProbingCapabilities] = useState(false);
+  const [localFfmpegCapabilities, setLocalFfmpegCapabilities] =
+    useState<LocalFfmpegCapabilities | null>(null);
+  const [isProbingLocalFfmpeg, setIsProbingLocalFfmpeg] = useState(false);
   const [progress, setProgress] = useState<ExportProgressState>(INITIAL_PROGRESS);
   const [fullResult, setFullResult] = useState<ExportVideoResult | null>(null);
   const [sampleResult, setSampleResult] = useState<ExportVideoResult | null>(null);
@@ -193,15 +201,15 @@ export function useVideoExport(options: UseVideoExportOptions) {
 
   const validationIssues = useMemo(() => {
     if (!snapshot) return [];
-    return validateExportProjectSnapshot(snapshot, config, capabilities);
-  }, [snapshot, config, capabilities]);
+    return validateExportProjectSnapshot(snapshot, config, capabilities, localFfmpegCapabilities);
+  }, [snapshot, config, capabilities, localFfmpegCapabilities]);
 
   const hasBlockingValidationError = useMemo(
     () => validationIssues.some((issue) => issue.severity === 'error'),
     [validationIssues],
   );
 
-  // Re-probe real browser codecs whenever open and resolution/fps/bitrate/format changes
+  // Re-probe real browser codecs whenever open and resolution/fps/bitrate/format/hardware changes
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
@@ -213,6 +221,7 @@ export function useVideoExport(options: UseVideoExportOptions) {
       config.fps,
       config.videoBitrateBps,
       config.format,
+      config.hardwareAcceleration,
     )
       .then((report) => {
         if (!cancelled) {
@@ -228,7 +237,47 @@ export function useVideoExport(options: UseVideoExportOptions) {
     return () => {
       cancelled = true;
     };
-  }, [isOpen, config.width, config.height, config.fps, config.videoBitrateBps, config.format]);
+  }, [
+    isOpen,
+    config.width,
+    config.height,
+    config.fps,
+    config.videoBitrateBps,
+    config.format,
+    config.hardwareAcceleration,
+  ]);
+
+  const refreshLocalFfmpegCapabilities = useCallback((forceRefresh = false) => {
+    setIsProbingLocalFfmpeg(true);
+    void fetchLocalFfmpegCapabilities(forceRefresh)
+      .then((report) => {
+        setLocalFfmpegCapabilities(report);
+      })
+      .finally(() => {
+        setIsProbingLocalFfmpeg(false);
+      });
+  }, []);
+
+  // Probe local FFmpeg server capabilities whenever modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    setIsProbingLocalFfmpeg(true);
+    void fetchLocalFfmpegCapabilities(false)
+      .then((report) => {
+        if (!cancelled) {
+          setLocalFfmpegCapabilities(report);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsProbingLocalFfmpeg(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
 
   const openExportModal = useCallback(() => {
     if (isExportingRef.current) return;
@@ -385,6 +434,18 @@ export function useVideoExport(options: UseVideoExportOptions) {
 
   const setFormat = useCallback((format: ExportContainerFormat) => {
     updateConfig({ format });
+  }, [updateConfig]);
+
+  const setRenderEngine = useCallback((renderEngine: ExportRenderEngineMode) => {
+    updateConfig({ renderEngine });
+  }, [updateConfig]);
+
+  const setHardwareAcceleration = useCallback((hardwareAcceleration: ExportHardwarePreference) => {
+    updateConfig({ hardwareAcceleration });
+  }, [updateConfig]);
+
+  const setFfmpegEncoder = useCallback((ffmpegEncoder: FfmpegEncoderId) => {
+    updateConfig({ ffmpegEncoder });
   }, [updateConfig]);
 
   /**
@@ -586,6 +647,8 @@ export function useVideoExport(options: UseVideoExportOptions) {
     config,
     capabilities,
     isProbingCapabilities,
+    localFfmpegCapabilities,
+    isProbingLocalFfmpeg,
     progress,
     fullResult,
     sampleResult,
@@ -611,6 +674,10 @@ export function useVideoExport(options: UseVideoExportOptions) {
     applySocialPreset,
     setFps,
     setFormat,
+    setRenderEngine,
+    setHardwareAcceleration,
+    setFfmpegEncoder,
+    refreshLocalFfmpegCapabilities,
     renderPreviewFrameToCanvas,
     registerLiveProgressCanvas,
     startFullExport,

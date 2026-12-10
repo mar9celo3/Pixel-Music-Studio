@@ -7,6 +7,7 @@ import {
   CopyPlus,
   Crosshair,
   Film,
+  Flag,
   Magnet,
   Maximize2,
   Music,
@@ -15,9 +16,11 @@ import {
   Sparkles,
   Trash2,
   Undo2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { formatAudioTime } from '../../services/audioService';
 import { SNAP_MODE_LABELS_ES, type TimelineSnapMode } from '../../types/timeline';
 
 interface TimelineToolbarProps {
@@ -31,9 +34,15 @@ interface TimelineToolbarProps {
   pxPerSec: number;
   hasAudio: boolean;
   autoAdaptNewClipsToAudio: boolean;
+  playheadSec: number;
+  videoEndSec: number | null;
+  isPickingFinalCut: boolean;
   onUndo: () => void;
   onRedo: () => void;
   onSplit: () => void;
+  onTogglePickFinalCut: () => void;
+  onSetFinalCutAtPlayhead: () => void;
+  onClearFinalCut: () => void;
   onCopy: () => void;
   onPaste: () => void;
   onDuplicate: () => void;
@@ -68,9 +77,15 @@ export function TimelineToolbar({
   pxPerSec,
   hasAudio,
   autoAdaptNewClipsToAudio,
+  playheadSec,
+  videoEndSec,
+  isPickingFinalCut,
   onUndo,
   onRedo,
   onSplit,
+  onTogglePickFinalCut,
+  onSetFinalCutAtPlayhead,
+  onClearFinalCut,
   onCopy,
   onPaste,
   onDuplicate,
@@ -136,6 +151,67 @@ export function TimelineToolbar({
           <Scissors className="h-3.5 w-3.5 text-[#f59e0b]" aria-hidden="true" />
           <span>Dividir</span>
         </button>
+
+        {/* Final Video Cut (Out Point) Control */}
+        <div className="inline-flex items-center">
+          <button
+            type="button"
+            onClick={onTogglePickFinalCut}
+            aria-pressed={isPickingFinalCut}
+            title={
+              isPickingFinalCut
+                ? 'Haz clic en la línea de tiempo para elegir el corte final (Esc para cancelar)'
+                : 'Seleccionar el corte final del video en la línea de tiempo (define la duración final)'
+            }
+            data-testid="timeline-final-cut-btn"
+            className={`inline-flex items-center gap-1 border px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              videoEndSec !== null ? 'rounded-l' : 'rounded'
+            } ${
+              isPickingFinalCut
+                ? 'border-[#fb923c] bg-[#431407] text-[#fed7aa] ring-1 ring-[#fb923c]/70'
+                : videoEndSec !== null
+                  ? 'border-[#f59e0b]/80 bg-[#2a1a08] text-[#fde68a] hover:bg-[#3a240b]'
+                  : 'border-[#233048] bg-[#111827] text-[#d8e3f4] hover:border-[#f59e0b]/70 hover:bg-[#1f1a14]'
+            }`}
+          >
+            <Flag
+              className={`h-3.5 w-3.5 ${
+                isPickingFinalCut || videoEndSec !== null ? 'text-[#fb923c]' : 'text-[#fbbf24]'
+              }`}
+              aria-hidden="true"
+            />
+            <span>
+              {isPickingFinalCut
+                ? 'Elige corte final...'
+                : videoEndSec !== null
+                  ? `Corte final · ${formatAudioTime(videoEndSec)}`
+                  : 'Corte final'}
+            </span>
+          </button>
+          {isPickingFinalCut && playheadSec >= 0.5 && (
+            <button
+              type="button"
+              onClick={onSetFinalCutAtPlayhead}
+              data-testid="timeline-final-cut-at-playhead-btn"
+              title={`Fijar el corte final en la posición actual del cabezal (${formatAudioTime(playheadSec)})`}
+              className="ml-1 inline-flex items-center gap-1 rounded border border-[#fb923c]/80 bg-[#7c2d12] px-2 py-1 text-[11px] font-semibold text-[#ffedd5] hover:bg-[#9a3412] whitespace-nowrap"
+            >
+              <span>En cabezal ({formatAudioTime(playheadSec)})</span>
+            </button>
+          )}
+          {videoEndSec !== null && (
+            <button
+              type="button"
+              onClick={onClearFinalCut}
+              aria-label="Quitar corte final del video"
+              title="Quitar corte final y restaurar duración completa"
+              data-testid="timeline-clear-final-cut-btn"
+              className="inline-flex items-center justify-center rounded-r border border-l-0 border-[#f59e0b]/80 bg-[#2a1a08] px-1.5 py-1 text-[#fde68a] transition-colors hover:bg-[#7c2d12] hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
         <button
           type="button"
           onClick={onCopy}

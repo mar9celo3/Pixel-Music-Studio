@@ -70,6 +70,7 @@ export interface FrameRenderOptions {
   framingMode: ExportFramingMode;
   pixelScalingMode: PixelScalingMode;
   audioEnvelope?: OfflineAudioEnvelope | null;
+  willReadFrequently?: boolean;
 }
 
 export interface RenderFrameAtTimeContext {
@@ -1311,7 +1312,10 @@ export class OfflineVideoRenderer {
     const canvas = document.createElement('canvas');
     canvas.width = options.width;
     canvas.height = options.height;
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx = canvas.getContext('2d', {
+      alpha: false,
+      willReadFrequently: Boolean(options.willReadFrequently),
+    });
     if (!ctx) {
       throw new Error('No se pudo inicializar el contexto Canvas 2D para el renderizado.');
     }

@@ -191,6 +191,8 @@ export type TimelineSnapMode = '1s' | '0.5s' | '0.25s' | 'beats' | 'clips';
 export interface TimelineProjectData {
   /** Total timeline length in seconds */
   durationSec: number;
+  /** Optional explicit final cut point in seconds (defines final exported & played video duration) */
+  videoEndSec?: number | null;
   tracks: TimelineTrack[];
   clips: TimelineClip[];
   /** Optional detected or manual musical beat positions in seconds */
@@ -210,6 +212,7 @@ export interface WaveformData {
 }
 
 export const MIN_CLIP_DURATION_SEC = 0.2;
+export const MIN_VIDEO_END_SEC = 0.5;
 export const DEFAULT_TIMELINE_DURATION_SEC = 30;
 
 export const TRACK_TYPE_META: Record<

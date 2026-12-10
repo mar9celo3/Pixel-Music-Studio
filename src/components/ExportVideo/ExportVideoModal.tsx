@@ -9,14 +9,21 @@ import {
   HardDrive,
   Loader2,
   Play,
+  RefreshCw,
   Sliders,
   Sparkles,
+  Terminal,
   Volume2,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { formatFileSize } from '../../services/audioService';
 import { computeAspectRatioLabel } from '../../services/exportConfigService';
+import {
+  ALLOWED_FFMPEG_ENCODERS,
+  FFMPEG_ENCODER_LABELS,
+} from '../../services/ffmpegCommandBuilder';
 import {
   EXPORT_AUDIO_BITRATE_OPTIONS,
   EXPORT_FPS_OPTIONS,
@@ -33,13 +40,17 @@ import {
   type ExportFileSizeEstimate,
   type ExportFps,
   type ExportFramingMode,
+  type ExportHardwarePreference,
   type ExportMemoryAssessment,
   type ExportProgressState,
   type ExportQualityProfileId,
+  type ExportRenderEngineMode,
   type ExportReviewCheckpoint,
   type ExportValidationIssue,
   type ExportVideoConfig,
   type ExportVideoResult,
+  type FfmpegEncoderId,
+  type LocalFfmpegCapabilities,
   type PixelScalingMode,
   type ResolutionPresetOption,
   type SocialExportPreset,
@@ -55,6 +66,8 @@ interface ExportVideoModalProps {
   config: ExportVideoConfig;
   capabilities: CodecSupportReport | null;
   isProbingCapabilities: boolean;
+  localFfmpegCapabilities: LocalFfmpegCapabilities | null;
+  isProbingLocalFfmpeg: boolean;
   progress: ExportProgressState;
   fullResult: ExportVideoResult | null;
   sampleResult: ExportVideoResult | null;
@@ -79,6 +92,10 @@ interface ExportVideoModalProps {
   onApplySocialPreset: (preset: SocialExportPreset) => void;
   onSelectFps: (fps: ExportFps) => void;
   onSelectFormat: (format: ExportContainerFormat) => void;
+  onSelectRenderEngine: (engine: ExportRenderEngineMode) => void;
+  onSelectHardwareAcceleration: (pref: ExportHardwarePreference) => void;
+  onSelectFfmpegEncoder: (encoder: FfmpegEncoderId) => void;
+  onRefreshLocalFfmpeg: () => void;
   onRenderPreviewFrame: (canvas: HTMLCanvasElement, timeSec: number) => void;
   onRegisterLiveProgressCanvas: (canvas: HTMLCanvasElement | null) => void;
   onStartFullExport: () => void;
@@ -98,6 +115,16 @@ const QUALITY_ORDER: ExportQualityProfileId[] = ['economic', 'standard', 'high',
 const FRAMING_ORDER: ExportFramingMode[] = ['fit', 'fill', 'preserve', 'crop', 'extended-bg'];
 const SCALING_ORDER: PixelScalingMode[] = ['nearest', 'bilinear', 'auto'];
 
+const HARDWARE_ACCEL_OPTIONS: Array<{
+  id: ExportHardwarePreference;
+  label: string;
+  hint: string;
+}> = [
+  { id: 'prefer-hardware', label: 'GPU (Hardware)', hint: 'Prioriza tarjeta gráfica (AMD / NVIDIA / Intel)' },
+  { id: 'prefer-software', label: 'CPU (Software)', hint: 'Codificación por procesador (máxima compatibilidad)' },
+  { id: 'no-preference', label: 'Automático', hint: 'El navegador elige GPU o CPU según disponibilidad' },
+];
+
 export function ExportVideoModal(props: ExportVideoModalProps) {
   const {
     open,
@@ -106,6 +133,8 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
     config,
     capabilities,
     isProbingCapabilities,
+    localFfmpegCapabilities,
+    isProbingLocalFfmpeg,
     progress,
     fullResult,
     sampleResult,
@@ -130,6 +159,10 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
     onApplySocialPreset,
     onSelectFps,
     onSelectFormat,
+    onSelectRenderEngine,
+    onSelectHardwareAcceleration,
+    onSelectFfmpegEncoder,
+    onRefreshLocalFfmpeg,
     onRenderPreviewFrame,
     onRegisterLiveProgressCanvas,
     onStartFullExport,
@@ -185,6 +218,8 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
   const durationSec = snapshot.durationSec;
   const bitrateMbps = Number((config.videoBitrateBps / 1_000_000).toFixed(1));
   const isGeneratingSample = activeJobKind === 'sample';
+  const isLocalFfmpegMode = config.renderEngine === 'local-ffmpeg';
+  const isActiveEngineProbing = isLocalFfmpegMode ? isProbingLocalFfmpeg : isProbingCapabilities;
 
   return (
     <div
@@ -209,7 +244,19 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
                 EXPORTAR VIDEO
               </h2>
               <p className="text-[11px] text-[#9fb0cb]">
-                {snapshot.projectName} · {durationSec.toFixed(1)}s ·{' '}
+                {snapshot.projectName} ·{' '}
+                <span data-testid="export-header-duration" className="font-mono-tabular text-[#eef3fb]">
+                  {durationSec.toFixed(1)}s
+                </span>
+                {typeof snapshot.timeline.videoEndSec === 'number' && (
+                  <span
+                    data-testid="export-final-cut-badge"
+                    className="ml-1.5 rounded border border-[#f59e0b]/60 bg-[#2a1a08] px-1.5 py-0.5 text-[10px] font-semibold text-[#fde68a]"
+                  >
+                    Corte final
+                  </span>
+                )}{' '}
+                ·{' '}
                 <span data-testid="export-header-frame-count" className="font-mono-tabular text-[#7dd3fc]">
                   {exactTotalFrames} fotogramas @ {config.fps} FPS
                 </span>
@@ -419,7 +466,7 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
                         <button
                           type="button"
                           onClick={() => onStartSampleExport(previewTimeSec, 3)}
-                          disabled={isExporting || hasBlockingValidationError || isProbingCapabilities}
+                          disabled={isExporting || hasBlockingValidationError || isActiveEngineProbing}
                           data-testid="export-sample-btn"
                           className="inline-flex items-center gap-1.5 rounded border border-[#38bdf8]/60 bg-[#0c243a] px-3 py-1.5 text-[11px] font-semibold text-[#e0f2fe] transition-colors hover:bg-[#133554] disabled:cursor-not-allowed disabled:opacity-40"
                         >
@@ -464,6 +511,9 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
                               Muestra lista · {sampleResult.width}×{sampleResult.height} ·{' '}
                               {sampleResult.durationSec.toFixed(1)}s ·{' '}
                               {formatFileSize(sampleResult.fileSizeBytes)}
+                              {sampleResult.accelerationLabel
+                                ? ` · ${sampleResult.accelerationLabel}`
+                                : ''}
                             </span>
                           </span>
                           <button
@@ -534,25 +584,242 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
                       </div>
                     </div>
 
-                    {/* Live probed codec transparency strip */}
-                    <div
-                      data-testid="export-codec-status"
-                      className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded border border-[#1d283d] bg-[#080d18] px-2.5 py-1.5 text-[11px]"
-                    >
-                      <div className="flex items-center gap-1.5 text-[#cbd5e1]">
-                        <Cpu className="h-3.5 w-3.5 text-[#38bdf8]" aria-hidden="true" />
-                        {isProbingCapabilities ? (
-                          <span className="text-[#9fb0cb]">Verificando códecs del navegador...</span>
-                        ) : capabilities ? (
-                          <span>
-                            Motor:{' '}
-                            <strong className="text-[#eef3fb]">
-                              {capabilities.resolvedFormat?.toUpperCase() ?? 'No compatible'}
-                            </strong>{' '}
-                            · {capabilities.resolvedVideoCodecLabel} · {capabilities.resolvedAudioCodecLabel}
+                    {/* Render Engine & GPU / CPU Hardware Acceleration Controls */}
+                    <div className="sm:col-span-2 flex flex-col gap-2.5 border-t border-[#1d283d] pt-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-[#cbd5e1] uppercase">
+                          <Zap className="h-3.5 w-3.5 text-[#34d399]" aria-hidden="true" />
+                          <span>Motor y aceleración (GPU / CPU)</span>
+                        </span>
+                        {localFfmpegCapabilities?.encoders.h264_amf && (
+                          <span className="rounded border border-[#10b981]/50 bg-[#0b2a22] px-1.5 py-0.5 text-[10px] font-semibold text-[#6ee7b7]">
+                            AMD AMF disponible
                           </span>
-                        ) : null}
+                        )}
                       </div>
+
+                      {/* Engine Switcher: WebCodecs Browser vs Local FFmpeg (AMD Windows) */}
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        <button
+                          type="button"
+                          onClick={() => onSelectRenderEngine('webcodecs')}
+                          data-testid="export-engine-webcodecs"
+                          className={`flex items-start gap-2 rounded border px-2.5 py-2 text-left transition-colors ${
+                            !isLocalFfmpegMode
+                              ? 'border-[#38bdf8] bg-[#0c243a] text-[#eef3fb]'
+                              : 'border-[#233048] bg-[#111827] text-[#9fb0cb] hover:border-[#3b5278] hover:text-white'
+                          }`}
+                        >
+                          <Zap
+                            className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                              !isLocalFfmpegMode ? 'text-[#38bdf8]' : 'text-[#64748b]'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold">Navegador (WebCodecs)</div>
+                            <div className="text-[10px] text-[#8ca0c2]">
+                              Aceleración GPU/CPU directa sin instalar nada
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => onSelectRenderEngine('local-ffmpeg')}
+                          data-testid="export-engine-local-ffmpeg"
+                          className={`flex items-start gap-2 rounded border px-2.5 py-2 text-left transition-colors ${
+                            isLocalFfmpegMode
+                              ? 'border-[#34d399] bg-[#0b2a22] text-[#ecfdf5]'
+                              : 'border-[#233048] bg-[#111827] text-[#9fb0cb] hover:border-[#3b5278] hover:text-white'
+                          }`}
+                        >
+                          <Terminal
+                            className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                              isLocalFfmpegMode ? 'text-[#34d399]' : 'text-[#64748b]'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold">
+                              FFmpeg local (GPU AMD Windows)
+                            </div>
+                            <div className="text-[10px] text-[#8ca0c2]">
+                              Usa h264_amf / hevc_amf en tu PC o CPU local
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+
+                      {!isLocalFfmpegMode ? (
+                        <>
+                          {/* WebCodecs GPU / CPU / Auto selector */}
+                          <div>
+                            <span className="mb-1 block text-[10px] font-semibold text-[#9fb0cb]">
+                              Preferencia de aceleración WebCodecs
+                            </span>
+                            <div className="grid grid-cols-3 gap-1">
+                              {HARDWARE_ACCEL_OPTIONS.map((opt) => {
+                                const isSelected = config.hardwareAcceleration === opt.id;
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    title={opt.hint}
+                                    onClick={() => onSelectHardwareAcceleration(opt.id)}
+                                    data-testid={`export-hw-${opt.id}`}
+                                    className={`rounded border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                                      isSelected
+                                        ? 'border-[#38bdf8] bg-[#0c243a] text-[#e0f2fe]'
+                                        : 'border-[#233048] bg-[#111827] text-[#9fb0cb] hover:border-[#3b5278] hover:text-white'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          {/* Live probed WebCodecs transparency strip */}
+                          <div
+                            data-testid="export-codec-status"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1d283d] bg-[#080d18] px-2.5 py-1.5 text-[11px]"
+                          >
+                            <div className="flex items-center gap-1.5 text-[#cbd5e1]">
+                              <Cpu className="h-3.5 w-3.5 shrink-0 text-[#38bdf8]" aria-hidden="true" />
+                              {isProbingCapabilities ? (
+                                <span className="text-[#9fb0cb]">
+                                  Verificando códecs y aceleración GPU/CPU...
+                                </span>
+                              ) : capabilities ? (
+                                <span>
+                                  <strong className="text-[#eef3fb]">
+                                    {capabilities.resolvedFormat?.toUpperCase() ?? 'No compatible'}
+                                  </strong>{' '}
+                                  · {capabilities.resolvedVideoCodecLabel} ·{' '}
+                                  <strong className="text-[#7dd3fc]">
+                                    {capabilities.resolvedAccelerationLabel}
+                                  </strong>{' '}
+                                  · {capabilities.resolvedAudioCodecLabel}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          {/* Local FFmpeg AMD Windows encoder selector & live status */}
+                          <div className="flex flex-col gap-2 rounded border border-[#1d283d] bg-[#080d18] p-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div
+                                data-testid="export-ffmpeg-status"
+                                className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] text-[#cbd5e1]"
+                              >
+                                <Terminal
+                                  className={`h-3.5 w-3.5 shrink-0 ${
+                                    localFfmpegCapabilities?.ffmpegAvailable
+                                      ? 'text-[#34d399]'
+                                      : 'text-[#fbbf24]'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                {isProbingLocalFfmpeg ? (
+                                  <span className="truncate text-[#9fb0cb]">
+                                    Detectando FFmpeg local y GPU AMD AMF...
+                                  </span>
+                                ) : localFfmpegCapabilities?.ffmpegAvailable ? (
+                                  <span className="truncate">
+                                    FFmpeg{' '}
+                                    <strong className="font-mono-tabular text-[#eef3fb]">
+                                      {(localFfmpegCapabilities.ffmpegVersion ?? 'listo').split('-')[0]}
+                                    </strong>{' '}
+                                    · Recomendado:{' '}
+                                    <strong className="text-[#6ee7b7]">
+                                      {localFfmpegCapabilities.recommendedLabel}
+                                    </strong>
+                                  </span>
+                                ) : (
+                                  <span className="truncate text-[#fde68a]">
+                                    {localFfmpegCapabilities?.serverReachable
+                                      ? 'FFmpeg no encontrado (instala: winget install Gyan.FFmpeg)'
+                                      : 'Servidor local no detectado (abre con INICIAR.bat)'}
+                                  </span>
+                                )}
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={onRefreshLocalFfmpeg}
+                                disabled={isProbingLocalFfmpeg}
+                                data-testid="export-ffmpeg-refresh-btn"
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-[#233048] bg-[#111827] px-2 py-0.5 text-[10px] font-semibold text-[#cbd5e1] transition-colors hover:border-[#38bdf8] hover:text-white disabled:opacity-40"
+                              >
+                                <RefreshCw
+                                  className={`h-3 w-3 ${isProbingLocalFfmpeg ? 'animate-spin' : ''}`}
+                                  aria-hidden="true"
+                                />
+                                <span>Detectar</span>
+                              </button>
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor="export-ffmpeg-encoder-select"
+                                className="mb-1 block text-[10px] font-semibold text-[#9fb0cb]"
+                              >
+                                Codificador FFmpeg local (AMD AMF / GPU / CPU)
+                              </label>
+                              <select
+                                id="export-ffmpeg-encoder-select"
+                                value={config.ffmpegEncoder}
+                                onChange={(e) =>
+                                  onSelectFfmpegEncoder(e.target.value as FfmpegEncoderId)
+                                }
+                                data-testid="export-ffmpeg-encoder-select"
+                                className="w-full rounded border border-[#2a3b58] bg-[#0d1321] px-2 py-1.5 text-xs text-[#eef3fb] focus:border-[#34d399] focus:outline-none"
+                              >
+                                {ALLOWED_FFMPEG_ENCODERS.map((encId) => {
+                                  const available =
+                                    encId === 'auto'
+                                      ? Boolean(localFfmpegCapabilities?.ffmpegAvailable)
+                                      : encId === 'h264_amf'
+                                        ? Boolean(localFfmpegCapabilities?.encoders.h264_amf)
+                                        : encId === 'hevc_amf'
+                                          ? Boolean(localFfmpegCapabilities?.encoders.hevc_amf)
+                                          : encId === 'h264_nvenc'
+                                            ? Boolean(localFfmpegCapabilities?.encoders.h264_nvenc)
+                                            : encId === 'h264_qsv'
+                                              ? Boolean(localFfmpegCapabilities?.encoders.h264_qsv)
+                                              : encId === 'libx264'
+                                                ? Boolean(localFfmpegCapabilities?.encoders.libx264)
+                                                : Boolean(
+                                                    localFfmpegCapabilities?.encoders.libvpx_vp9,
+                                                  );
+                                  const suffix =
+                                    encId !== 'auto' &&
+                                    localFfmpegCapabilities?.ffmpegAvailable &&
+                                    !available
+                                      ? ' (no detectado aquí)'
+                                      : '';
+                                  return (
+                                    <option key={encId} value={encId}>
+                                      {FFMPEG_ENCODER_LABELS[encId]}
+                                      {suffix}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                              <p className="mt-1 text-[10px] text-[#8ca0c2]">
+                                En Windows con GPU AMD Radeon y FFmpeg instalado (Gyan.FFmpeg),{' '}
+                                <strong className="text-[#cbd5e1]">Automático</strong> activa{' '}
+                                <code className="font-mono-tabular text-[#6ee7b7]">h264_amf</code>{' '}
+                                por hardware automáticamente.
+                              </p>
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
                   </section>
 
@@ -924,7 +1191,9 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
         {view === 'config' && (
           <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[#233048] bg-[#0d1424] px-4 py-3">
             <p className="text-[11px] text-[#8ca0c2]">
-              Renderizado determinista local en tu navegador · Sin marca de agua · Proyecto original protegido
+              {isLocalFfmpegMode
+                ? 'Codificación local con FFmpeg (AMD AMF / GPU / CPU) · Sin marca de agua · Proyecto original protegido'
+                : 'Renderizado determinista con WebCodecs (GPU/CPU) · Sin marca de agua · Proyecto original protegido'}
             </p>
 
             <div className="flex items-center gap-2">
@@ -939,7 +1208,7 @@ export function ExportVideoModal(props: ExportVideoModalProps) {
               <button
                 type="button"
                 onClick={onStartFullExport}
-                disabled={isExporting || hasBlockingValidationError || isProbingCapabilities}
+                disabled={isExporting || hasBlockingValidationError || isActiveEngineProbing}
                 data-testid="export-start-btn"
                 className="inline-flex items-center gap-2 rounded border border-[#34d399]/70 bg-[#059669] px-5 py-2 text-xs font-bold tracking-wide text-white shadow-sm transition-colors hover:bg-[#10b981] disabled:cursor-not-allowed disabled:opacity-40"
               >
